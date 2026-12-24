@@ -1,0 +1,35 @@
+backend/.env
+backend/.venv/
+backend/.pytest_cache/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/*.db
+backend/.snr-server.pid
+backend/*.log
+*.py[cod]
+
+# Environment files and local credentials
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+*_api_key*
+*api-key*
+*.pem
+*.key
+
+# Dependencies, build output, and local runtime data
+node_modules/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+dist/
+build/
+coverage/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.pid
