@@ -174,6 +174,7 @@ def test_email_template_escapes_dynamic_content():
     html = notify._email_html("<script>bad</script>", "price < 2\nsecond line")
     assert "&lt;script&gt;bad&lt;/script&gt;" in html
     assert "price &lt; 2<br />second line" in html
+<<<<<<< HEAD
     assert "SNR STORYLINE ALERTS" in html
     assert 'src="cid:snr-logo"' in html
     assert 'width="170"' in html
@@ -211,3 +212,6 @@ def test_send_email_embeds_the_logo(monkeypatch):
     assert len(logo_parts) == 1
     assert logo_parts[0].get_content_type() == "image/jpeg"
     assert logo_parts[0].get_content_disposition() == "inline"
+=======
+    assert "SNR Storyline Alerts" in html
+>>>>>>> origin/main

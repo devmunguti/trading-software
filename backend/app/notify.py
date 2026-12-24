@@ -6,12 +6,18 @@ import smtplib
 from dataclasses import dataclass
 from email.message import EmailMessage
 from html import escape
+<<<<<<< HEAD
 from pathlib import Path
+=======
+>>>>>>> origin/main
 
 import httpx
 
 log = logging.getLogger("snr.notify")
+<<<<<<< HEAD
 LOGO_PATH = Path(__file__).resolve().parents[2] / "my logo.jpeg"
+=======
+>>>>>>> origin/main
 
 
 @dataclass
@@ -43,6 +49,7 @@ def _email_html(subject: str, body: str) -> str:
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{title}</title>
   </head>
+<<<<<<< HEAD
   <body style="margin:0;background-color:#f3f5f8;font-family:Arial,Helvetica,sans-serif;color:#192536">
     <div style="display:none;max-height:0;overflow:hidden;opacity:0">{title}</div>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f3f5f8">
@@ -68,6 +75,23 @@ def _email_html(subject: str, body: str) -> str:
         <p style="margin:14px 0 0;color:#7a8594;font-size:11px;line-height:18px;text-align:center">
           Please review every alert and manage trades manually.
         </p>
+=======
+  <body style="margin:0;background-color:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#212121">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#eeeeee">
+      <tr><td align="center" style="padding:20px">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background-color:#ffffff">
+          <tr><td align="center" style="padding:20px;background-color:#252f3d;color:#ffffff;font-size:18px;font-weight:bold">
+            SNR Storyline Alerts
+          </td></tr>
+          <tr><td style="padding:28px 35px">
+            <h1 style="margin:0 0 16px;color:#333333;font-size:20px">{title}</h1>
+            <p style="margin:0;color:#333333;font-size:14px;line-height:24px">{content}</p>
+          </td></tr>
+          <tr><td style="padding:20px 35px;border-top:1px solid #eaeaea;color:#555555;font-size:12px;line-height:20px">
+            Automated market update. This service does not place or manage trades.
+          </td></tr>
+        </table>
+>>>>>>> origin/main
       </td></tr>
     </table>
   </body>
@@ -81,6 +105,7 @@ def send_email(cfg, subject: str, body: str) -> bool:
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, cfg.email_from, ", ".join(to)
     msg.set_content(body)
+<<<<<<< HEAD
     try:
         logo = LOGO_PATH.read_bytes()
         msg.add_alternative(_email_html(subject, body), subtype="html")
@@ -89,6 +114,10 @@ def send_email(cfg, subject: str, body: str) -> bool:
             raise RuntimeError("HTML email part was not created")
         html_part.add_related(logo, maintype="image", subtype="jpeg", cid="<snr-logo>",
                               filename="snr-logo.jpeg", disposition="inline")
+=======
+    msg.add_alternative(_email_html(subject, body), subtype="html")
+    try:
+>>>>>>> origin/main
         if cfg.smtp_ssl:
             with smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=20) as s:
                 if cfg.smtp_user:
