@@ -21,6 +21,7 @@ import type {
 import {
   brokerTimeToUtcSeconds, expirySecondsRemaining, sortByAttention, symbolAttention,
 } from './deskLogic'
+import abyUniversityLogo from './assets/abyu-mark.png'
 import './App.css'
 
 const CandleChart = lazy(() => import('./CandleChart').then((module) => ({ default: module.CandleChart })))
@@ -34,12 +35,14 @@ type DeskContext = ProtectedContext & {
 }
 
 const pages = [
-  { to: '/', label: 'Today', short: 'TD', end: true },
-  { to: '/setups', label: 'Setups', short: 'ST' },
-  { to: '/alerts', label: 'Alerts', short: 'AL' },
-  { to: '/journal', label: 'Journal', short: 'JR' },
-  { to: '/settings', label: 'Settings', short: 'SE' },
-]
+  { to: '/', label: 'Today', icon: 'today' },
+  { to: '/setups', label: 'Setups', icon: 'setups' },
+  { to: '/alerts', label: 'Alerts', icon: 'alerts' },
+  { to: '/journal', label: 'Journal', icon: 'journal' },
+  { to: '/settings', label: 'Settings', icon: 'settings' },
+] as const
+
+type PageIconName = (typeof pages)[number]['icon']
 
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -134,6 +137,7 @@ function LoginPage() {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [passwordVisible, setPasswordVisible] = useState(false)
   const mutation = useMutation({
     mutationFn: async () => {
       await api.login(email, password)
@@ -149,29 +153,50 @@ function LoginPage() {
   if (session.data?.user) return <Navigate to="/" replace />
   return (
     <main className="login-screen">
-      <section className="login-card">
+      <section className="login-brand-panel">
         <Brand />
         <p className="eyebrow">PRIVATE MARKET WORKSPACE</p>
+        <h2>Follow the levels.<br />See the whole story.</h2>
+        <p className="login-brand-copy">
+          Track support and resistance, receive alerts, and review your decisions in one place.
+        </p>
+        <div className="login-security-note">
+          <strong>Alerts only · No trade execution</strong>
+          <p>Market data and journal activity stay in your private workspace.</p>
+        </div>
+      </section>
+      <section className="login-card">
         <h1>Welcome back</h1>
-        <p className="muted">Sign in to review your market storylines and trading journal.</p>
+        <p className="muted">Sign in to All By Yourself University.</p>
         {mutation.isError && <ErrorBanner message={messageOf(mutation.error)} />}
         <form className="stack-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault()
           mutation.mutate()
         }}>
-          <label>Email address
-            <input autoComplete="username" type="email" required maxLength={254}
+          <div className="login-field">
+            <label htmlFor="login-email">Email address</label>
+            <input id="login-email" autoComplete="username" type="email" required maxLength={254}
               value={email} onChange={(event) => setEmail(event.target.value)} />
-          </label>
-          <label>Password
-            <input autoComplete="current-password" type="password" required maxLength={256}
-              value={password} onChange={(event) => setPassword(event.target.value)} />
-          </label>
+          </div>
+          <div className="login-field">
+            <label htmlFor="login-password">Password</label>
+            <div className="password-field">
+              <input id="login-password" autoComplete="current-password"
+                type={passwordVisible ? 'text' : 'password'} required maxLength={256}
+                value={password} onChange={(event) => setPassword(event.target.value)} />
+              <button className="password-toggle" type="button" aria-controls="login-password"
+                aria-pressed={passwordVisible}
+                aria-label={passwordVisible ? 'Hide password' : 'Show password'}
+                onClick={() => setPasswordVisible((visible) => !visible)}>
+                {passwordVisible ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          </div>
           <button className="primary-button full-width" disabled={mutation.isPending}>
             {mutation.isPending ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
-        <p className="login-footnote">Private single-user access. Credentials are checked by the backend; no API key is sent to this app.</p>
+        <p className="login-footnote">Private access. Your credentials are checked securely by the backend.</p>
       </section>
     </main>
   )
@@ -213,9 +238,9 @@ function DeskLayout() {
         <p className="sidebar-label">WORKSPACE</p>
         <nav className="main-nav" aria-label="Main navigation">
           {pages.map((page) => (
-            <NavLink key={page.to} end={page.end} to={page.to}
+            <NavLink key={page.to} end={page.to === '/'} to={page.to}
               className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
-              <span className="nav-short">{page.short}</span><span>{page.label}</span>
+              <PageIcon name={page.icon} /><span>{page.label}</span>
             </NavLink>
           ))}
         </nav>
@@ -273,7 +298,7 @@ function PageHeading({ title, subtitle, refreshing = false }: {
 }) {
   return (
     <div className="page-heading">
-      <div><p className="eyebrow">SNR STORYLINES / {title.toUpperCase()}</p>
+      <div><p className="eyebrow">ALL BY YOURSELF UNIVERSITY / {title.toUpperCase()}</p>
         <h1>{title}</h1><p className="page-subtitle">{subtitle}</p></div>
       {refreshing && <span className="refresh-state">Updating…</span>}
     </div>
@@ -1264,8 +1289,41 @@ function StatusScreen({ title, detail, action }: { title: string; detail: string
 }
 
 function Brand() {
-  return <span className="brand-content"><span className="brand-mark">S</span>
-    <span><strong>SNR</strong><small>STORYLINES DESK</small></span></span>
+  return <span className="brand-content">
+    <span className="brand-logo-frame">
+      <img className="brand-logo" src={abyUniversityLogo} alt="" />
+    </span>
+    <span className="brand-name"><strong>All By Yourself</strong><small>UNIVERSITY</small></span>
+  </span>
+}
+
+function PageIcon({ name }: { name: PageIconName }) {
+  return (
+    <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {name === 'today' && <>
+        <rect x="3.5" y="3.5" width="7" height="7" rx="1" />
+        <rect x="13.5" y="3.5" width="7" height="7" rx="1" />
+        <rect x="3.5" y="13.5" width="7" height="7" rx="1" />
+        <rect x="13.5" y="13.5" width="7" height="7" rx="1" />
+      </>}
+      {name === 'setups' && <>
+        <path d="M4 19V5m0 4h3v5H4M11 19V3m0 5h3v7h-3M18 19V7m0 4h3v5h-3" />
+      </>}
+      {name === 'alerts' && <>
+        <circle cx="10.8" cy="10.8" r="6.6" />
+        <path d="m16 16 4.3 4.3" />
+      </>}
+      {name === 'journal' && <>
+        <rect x="5" y="4" width="15" height="17" rx="1.5" />
+        <path d="M9 4V2.5M16 4V2.5M8.5 9h8M8.5 13h8M8.5 17h5" />
+      </>}
+      {name === 'settings' && <>
+        <path d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.4-6.4L17 7m-10 10-1.4 1.4m12.8 0L17 17M7 7 5.6 5.6" />
+        <circle cx="12" cy="12" r="4" />
+      </>}
+    </svg>
+  )
 }
 
 export default App

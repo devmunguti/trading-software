@@ -23,6 +23,7 @@ dist/
 build/
 *.log
 *.pid
+.dev-run/
 
 # Design references and backend local state
 frontend/Frontend UI Figma/

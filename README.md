@@ -137,6 +137,22 @@ FastAPI server. Run `npm test`, `npm run lint`, and `npm run build` from `fronte
 FastAPI serves `frontend/dist` when present. Set `WEB_COOKIE_SECURE=true` behind HTTPS; local development
 uses `false`.
 
+#### Start and stop both services from Git Bash (Windows)
+
+After completing the setup above, open Git Bash in the project root and run:
+
+```bash
+bash scripts/dev.sh start
+bash scripts/dev.sh status
+bash scripts/dev.sh stop
+```
+
+The launcher starts FastAPI and Vite in the background, waits for their local health checks, and writes
+service logs and process IDs to the ignored `.dev-run/` folder. It stops only processes it started. If startup
+fails, inspect the matching `*.stderr.log` file there. The services can also be run manually using the commands
+above. If `status` reports an unmanaged listener, stop the old manually started service once from its terminal;
+the launcher intentionally will not take over or stop processes it did not start.
+
 ## 1. Deploy the app on Render
 
 1. Push this folder to a GitHub repo.
