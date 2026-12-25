@@ -25,8 +25,7 @@ build/
 *.pid
 .dev-run/
 
-# Design references and backend local state
-frontend/Frontend UI Figma/
+# Backend local state
 backend/**/__pycache__/
 backend/*.db
 backend/.snr-server.pid
