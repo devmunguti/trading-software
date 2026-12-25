@@ -29,13 +29,15 @@ class Bar:
 
 def candle_end(tf: str, t: int, next_t: int | None = None) -> int:
     """Close time of the candle that opened at t."""
-    if next_t is not None:
-        return next_t
     if tf == "MN1":
         d = datetime.fromtimestamp(t, tz=timezone.utc)
         y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
-        return int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp())
-    return t + TF_SECONDS[tf]
+        expected_end = int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp())
+    else:
+        expected_end = t + TF_SECONDS[tf]
+    if next_t is not None and t < next_t < expected_end:
+        return next_t
+    return expected_end
 
 
 def fmt_server(t: int | None) -> str:

@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     web_session_ttl_hours: int = 168
     web_cookie_secure: bool = False
     web_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    web_push_vapid_public_key: str = ""
+    web_push_vapid_private_key: SecretStr = SecretStr("")
+    web_push_vapid_subject: str = "mailto:admin@example.com"
 
     # --- email (SMTP)
     smtp_host: str = ""

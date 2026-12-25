@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlalchemy import (BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text,
                         UniqueConstraint, create_engine, inspect, select)
@@ -46,6 +47,28 @@ class SymbolMeta(Base):
     utc_offset: Mapped[int] = mapped_column(Integer, default=0)  # server - UTC, seconds
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     last_live_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_quote_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QuoteRow(Base):
+    __tablename__ = "quotes"
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    observed_t: Mapped[int] = mapped_column(BigInteger)
+    bid: Mapped[float] = mapped_column(Float)
+    ask: Mapped[float] = mapped_column(Float)
+    utc_offset: Mapped[int] = mapped_column(Integer, default=0)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class MarketScheduleRow(Base):
+    __tablename__ = "market_schedules"
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    timezone: Mapped[str] = mapped_column(String(64))
+    weekdays: Mapped[str] = mapped_column(Text)
+    open_time: Mapped[str] = mapped_column(String(5))
+    close_time: Mapped[str] = mapped_column(String(5))
+    holidays: Mapped[str] = mapped_column(Text, default="[]")
+    stale_after_minutes: Mapped[int] = mapped_column(Integer, default=120)
 
 
 class StorylineEventRow(Base):
@@ -63,6 +86,35 @@ class StorylineEventRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class StorylineRow(Base):
+    __tablename__ = "storylines"
+    __table_args__ = (UniqueConstraint("event_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    tf: Mapped[str] = mapped_column(String(4))
+    direction: Mapped[str] = mapped_column(String(8))
+    event_id: Mapped[int] = mapped_column(ForeignKey("storyline_events.id", ondelete="CASCADE"))
+    start_t: Mapped[int] = mapped_column(BigInteger)
+    start_level: Mapped[float] = mapped_column(Float)
+    start_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ended_t: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replacement_direction: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    last_evaluated_t: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class StorylineTargetRow(Base):
+    __tablename__ = "storyline_targets"
+    __table_args__ = (UniqueConstraint("storyline_id", "sequence"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    storyline_id: Mapped[int] = mapped_column(ForeignKey("storylines.id", ondelete="CASCADE"), index=True)
+    sequence: Mapped[int] = mapped_column(Integer)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(12))
+    selected_t: Mapped[int] = mapped_column(BigInteger)
+    reached_t: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 class SetupRow(Base):
     __tablename__ = "setups"
     __table_args__ = (UniqueConstraint("symbol", "h4_t", "side"),)
@@ -72,12 +124,15 @@ class SetupRow(Base):
     h4_t: Mapped[int] = mapped_column(BigInteger)
     entry: Mapped[float] = mapped_column(Float)
     sl: Mapped[float] = mapped_column(Float)
+    initial_sl: Mapped[float | None] = mapped_column(Float, nullable=True)
     tp: Mapped[float] = mapped_column(Float)
     rr: Mapped[float] = mapped_column(Float)
     expiry_t: Mapped[int] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(12), default="armed")  # armed|touched|tp|sl|expired
     touched_t: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     closed_t: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    result_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    result_r: Mapped[float | None] = mapped_column(Float, nullable=True)
     sl_stage: Mapped[int] = mapped_column(Integer, default=0)
     grade: Mapped[str] = mapped_column(String(2), default="C")
     detail: Mapped[str] = mapped_column(Text, default="{}")
@@ -93,6 +148,52 @@ class AlertRow(Base):
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AlertDeliveryRow(Base):
+    __tablename__ = "alert_deliveries"
+    __table_args__ = (UniqueConstraint("alert_id", "channel"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    alert_id: Mapped[int] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), index=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    channel: Mapped[str] = mapped_column(String(16))
+    payload: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AlertRuleRow(Base):
+    __tablename__ = "alert_rules"
+    __table_args__ = (UniqueConstraint("owner_id", "symbol", "kind"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("web_users.id", ondelete="CASCADE"), index=True)
+    symbol: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(24))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    channels: Mapped[str] = mapped_column(Text)
+    threshold_pips: Mapped[float | None] = mapped_column(Float, nullable=True)
+    minimum_grade: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    quiet_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    quiet_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class PushSubscriptionRow(Base):
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (UniqueConstraint("endpoint"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("web_users.id", ondelete="CASCADE"), index=True)
+    endpoint: Mapped[str] = mapped_column(Text)
+    p256dh: Mapped[str] = mapped_column(String(200))
+    auth: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class DealRow(Base):
@@ -169,19 +270,38 @@ engine = create_engine(_url, pool_pre_ping=True,
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
-def init_db() -> None:
-    Base.metadata.create_all(engine)
-    additions = {
-        "setups": {"sl_stage": "INTEGER NOT NULL DEFAULT 0"},
-        "deals": {"position_id": "BIGINT NOT NULL DEFAULT 0"},
-        "symbol_meta": {"last_live_received_at": "TIMESTAMP"},
-    }
-    with engine.begin() as connection:
-        for table, columns in additions.items():
-            existing = {column["name"] for column in inspect(connection).get_columns(table)}
-            for name, sql_type in columns.items():
-                if name not in existing:
-                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+def init_db(target_engine=engine) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    migration_root = Path(__file__).resolve().parents[1]
+    config = Config(str(migration_root / "alembic.ini"))
+    config.attributes["connection"] = None
+
+    with target_engine.connect() as connection:
+        postgres_lock = connection.dialect.name == "postgresql"
+        if postgres_lock:
+            connection.exec_driver_sql("SELECT pg_advisory_lock(742819364201)")
+            connection.commit()
+
+        try:
+            tables = set(inspect(connection).get_table_names())
+            if "alembic_version" in tables:
+                versions = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+            else:
+                versions = []
+            connection.commit()
+
+            config.attributes["connection"] = connection
+            if not versions and "candles" in tables:
+                command.stamp(config, "048091960df1")
+            command.upgrade(config, "head")
+        finally:
+            config.attributes["connection"] = None
+            if postgres_lock:
+                connection.rollback()
+                connection.exec_driver_sql("SELECT pg_advisory_unlock(742819364201)")
+                connection.commit()
 
 
 def upsert_candles(session, rows: list[dict]) -> None:

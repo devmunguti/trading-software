@@ -16,11 +16,12 @@ from starlette.responses import Response as StarletteResponse
 from starlette.types import Scope
 
 from . import service
-from .config import Settings, get_settings
-from .db import AlertRow, SessionLocal, SetupRow, SymbolMeta, init_db, load_bars
+from .config import Settings, get_settings, resolve_pip
+from .deliveries import deliver_alert_keys, deliver_due
+from .db import AlertRow, QuoteRow, SessionLocal, SetupRow, SymbolMeta, init_db, load_bars
 from .engine.setup import detect_confirmation
 from .notify import Message, dispatch
-from .schemas import BarsPayload, DealsPayload
+from .schemas import BarsPayload, DealsPayload, QuotesPayload
 from .web import bootstrap_admin, bootstrap_single_user, router as web_router
 
 logging.basicConfig(level=logging.INFO)
@@ -46,12 +47,20 @@ async def _kz_loop():
             def work():
                 with SessionLocal() as s:
                     return service.killzone_tick(s, cfg)
-            msgs = await asyncio.to_thread(work)
-            if msgs:
-                await asyncio.to_thread(dispatch, cfg, msgs)
+            await asyncio.to_thread(work)
         except Exception:  # noqa: BLE001
             log.exception("kill-zone loop")
         await asyncio.sleep(30)
+
+
+async def _delivery_loop():
+    cfg = get_settings()
+    while True:
+        try:
+            await asyncio.to_thread(deliver_due, cfg)
+        except Exception:  # noqa: BLE001
+            log.exception("alert delivery worker")
+        await asyncio.sleep(5)
 
 
 @asynccontextmanager
@@ -62,10 +71,13 @@ async def lifespan(app: FastAPI):
         bootstrap_single_user(cfg)
     else:
         bootstrap_admin(cfg)
-    task = asyncio.create_task(_kz_loop()) if get_settings().killzone_reminders else None
+    tasks = [asyncio.create_task(_delivery_loop())]
+    if cfg.killzone_reminders:
+        tasks.append(asyncio.create_task(_kz_loop()))
     yield
-    if task:
+    for task in tasks:
         task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="SNR Storylines Backend", lifespan=lifespan)
@@ -80,7 +92,7 @@ def health():
 def ingest_bars(p: BarsPayload, bg: BackgroundTasks, s=Depends(session_dep), cfg: Settings = Depends(get_settings)):
     info, msgs = service.ingest_bars(s, p, cfg)
     if msgs:
-        bg.add_task(dispatch, cfg, msgs)
+        bg.add_task(deliver_alert_keys, cfg, [message.key for message in msgs])
     return info
 
 
@@ -88,13 +100,50 @@ def ingest_bars(p: BarsPayload, bg: BackgroundTasks, s=Depends(session_dep), cfg
 def ingest_deals(p: DealsPayload, bg: BackgroundTasks, s=Depends(session_dep), cfg: Settings = Depends(get_settings)):
     info, msgs = service.ingest_deals(s, p, cfg)
     if msgs:
-        bg.add_task(dispatch, cfg, msgs)
+        bg.add_task(deliver_alert_keys, cfg, [message.key for message in msgs])
     return info
+
+
+@app.post("/api/ingest/quotes", dependencies=[Depends(auth)])
+def ingest_quotes(p: QuotesPayload, s=Depends(session_dep), cfg: Settings = Depends(get_settings)):
+    received_at = datetime.now(timezone.utc)
+    stored = 0
+    for item in p.quotes:
+        meta = s.get(SymbolMeta, item.symbol)
+        pip = resolve_pip(item.symbol, item.point, item.digits, cfg.pips())
+        if meta is None:
+            meta = SymbolMeta(
+                symbol=item.symbol, point=item.point, digits=item.digits, pip=pip,
+                utc_offset=p.server_utc_offset, updated_at=received_at,
+            )
+            s.add(meta)
+        else:
+            meta.point, meta.digits, meta.pip, meta.utc_offset, meta.updated_at = (
+                item.point, item.digits, pip, p.server_utc_offset, received_at,
+            )
+        meta.last_quote_received_at = received_at
+        quote = s.get(QuoteRow, item.symbol)
+        is_current = True
+        if quote is None:
+            quote = QuoteRow(symbol=item.symbol, observed_t=item.time, bid=item.bid, ask=item.ask,
+                             utc_offset=p.server_utc_offset, received_at=received_at)
+            s.add(quote)
+        elif item.time >= quote.observed_t:
+            quote.observed_t, quote.bid, quote.ask = item.time, item.bid, item.ask
+            quote.utc_offset, quote.received_at = p.server_utc_offset, received_at
+        else:
+            is_current = False
+        stored += 1
+        if is_current:
+            service.on_quote(s, item.symbol, item.bid, item.ask, item.time, cfg)
+    s.commit()
+    return {"stored": stored}
 
 
 @app.get("/api/symbols", dependencies=[Depends(auth)])
 def symbols(s=Depends(session_dep)):
-    return [{"symbol": r.symbol, "pip": r.pip, "digits": r.digits, "utc_offset": r.utc_offset}
+    return [{"symbol": r.symbol, "pip": r.pip, "digits": r.digits, "utc_offset": r.utc_offset,
+             "last_quote_received_at": r.last_quote_received_at}
             for r in s.execute(select(SymbolMeta)).scalars()]
 
 
@@ -108,8 +157,11 @@ def setups(symbol: str | None = None, limit: int = 50, s=Depends(session_dep)):
     q = select(SetupRow).order_by(SetupRow.id.desc()).limit(min(limit, 500))
     if symbol:
         q = q.where(SetupRow.symbol == symbol)
-    return [{"id": r.id, "symbol": r.symbol, "side": r.side, "entry": r.entry, "sl": r.sl, "tp": r.tp, "rr": r.rr,
-             "status": r.status, "sl_stage": r.sl_stage, "grade": r.grade, "detail": json.loads(r.detail)}
+    return [{"id": r.id, "symbol": r.symbol, "side": r.side, "entry": r.entry, "sl": r.sl,
+             "initial_sl": r.initial_sl, "tp": r.tp, "rr": r.rr, "status": r.status, "sl_stage": r.sl_stage,
+             "result_price": r.result_price, "result_r": r.result_r, "grade": r.grade,
+             "h4_t": r.h4_t, "expiry_t": r.expiry_t,
+             "detail": json.loads(r.detail)}
             for r in s.execute(q).scalars()]
 
 

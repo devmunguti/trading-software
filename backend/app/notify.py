@@ -33,6 +33,27 @@ def _split(csv: str) -> list[str]:
     return [x.strip() for x in csv.split(",") if x.strip()]
 
 
+def configured(cfg, channel: str) -> bool:
+    if channel == "email":
+        return bool(cfg.smtp_host and _split(cfg.email_to) and cfg.email_from)
+    if channel == "sms":
+        return bool(cfg.httpsms_api_key and cfg.httpsms_from and _split(cfg.httpsms_to))
+    if channel == "browser_push":
+        return bool(
+            cfg.web_push_vapid_public_key
+            and cfg.web_push_vapid_private_key.get_secret_value()
+            and cfg.web_push_vapid_subject
+        )
+    return False
+
+
+def enabled_channels(cfg, kind: str) -> list[str]:
+    return [
+        channel for channel, kinds in (("email", cfg.email_kinds), ("sms", cfg.sms_kinds))
+        if _enabled(kinds, kind)
+    ]
+
+
 def _email_html(subject: str, body: str) -> str:
     title = escape(subject)
     content = escape(body).replace("\n", "<br />")
@@ -139,3 +160,11 @@ def dispatch(cfg, messages: list[Message]) -> dict:
         result[m.key] = {"email": em, "sms": sm}
         log.info("alert %s -> email=%s sms=%s", m.key, em, sm)
     return result
+
+
+def send_channel(cfg, channel: str, title: str, body: str) -> bool:
+    if channel == "email":
+        return send_email(cfg, title, body)
+    if channel == "sms":
+        return send_sms(cfg, body)
+    raise ValueError(f"Unknown delivery channel: {channel}")

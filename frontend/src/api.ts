@@ -14,11 +14,55 @@ export interface SymbolMeta {
   digits: number
   utc_offset: number
   last_live_received_at: string | null
+  last_quote_received_at: string | null
+  feed_received_at: string | null
+  market_status: 'open' | 'closed' | 'unknown'
+  feed_status: 'fresh' | 'stale' | 'closed' | 'unknown'
+  age_minutes: number | null
+}
+
+export interface MarketSchedule {
+  symbol: string
+  timezone: string
+  weekdays: number[]
+  open_time: string
+  close_time: string
+  holidays: string[]
+  stale_after_minutes: number
+}
+
+export type AlertRuleKind =
+  | 'new_storyline' | 'level_distance' | 'target_distance' | 'setup_grade' | 'aligned' | 'killzone_open'
+
+export interface AlertRule {
+  id: number
+  symbol: string
+  kind: AlertRuleKind
+  enabled: boolean
+  channels: Array<'email' | 'sms' | 'browser_push'>
+  threshold_pips: number | null
+  minimum_grade: string | null
+  quiet_start: string | null
+  quiet_end: string | null
+  timezone: string
+  cooldown_minutes: number
+}
+
+export type AlertRuleWrite = Omit<AlertRule, 'id'>
+
+export interface LiveQuote {
+  symbol: string
+  observed_t: number
+  bid: number
+  ask: number
+  utc_offset: number
+  received_at: string
 }
 
 export interface Storyline {
   direction: 'bullish' | 'bearish'
   since: string
+  since_t: number
   level: number
   strength: string
   candle: string
@@ -51,10 +95,16 @@ export interface Setup {
   side: 'buy' | 'sell'
   entry: number
   sl: number
+  initial_sl: number | null
   tp: number
   rr: number
   status: string
   sl_stage: number
+  result_price: number | null
+  result_r: number | null
+  h4_t: number
+  expiry_t: number
+  created_at: string | null
   grade: string
   detail: {
     setup?: {
@@ -68,6 +118,44 @@ export interface Setup {
   }
 }
 
+export interface Candle {
+  time: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+export interface StorylineLifecycle {
+  id: number
+  symbol: string
+  timeframe: 'MN1' | 'W1' | 'D1'
+  direction: 'bullish' | 'bearish'
+  start_t: number
+  start_date: string
+  days_active: number
+  starting_level: number
+  start_price: number | null
+  current_price: number | null
+  target_zone: { price: number; status: 'waiting' } | null
+  target_status: 'waiting' | 'none' | 'reached'
+  progress_percent: number | null
+  would_be_replaced_by: 'bullish' | 'bearish'
+  replaced_by: 'bullish' | 'bearish' | null
+  ended_t: number | null
+  ended_date: string | null
+  active: boolean
+  outcome: string
+  target_history: Array<{
+    sequence: number
+    price: number | null
+    status: 'waiting' | 'none' | 'reached'
+    selected_t: number
+    reached_t: number | null
+  }>
+}
+
 export interface SystemAlert {
   id: number
   kind: string
@@ -75,6 +163,13 @@ export interface SystemAlert {
   title: string
   body: string
   created_at: string
+  deliveries: Array<{
+    channel: string
+    status: string
+    attempts: number
+    last_error: string | null
+    updated_at: string
+  }>
 }
 
 export interface ImportedTrade {
@@ -188,8 +283,34 @@ export const api = {
     csrfToken = ''
   },
   symbols: () => request<SymbolMeta[]>('/symbols'),
+  quotes: () => request<LiveQuote[]>('/quotes'),
+  marketSchedules: () => request<MarketSchedule[]>('/market-schedules'),
+  saveMarketSchedule: (symbol: string, schedule: Omit<MarketSchedule, 'symbol'>) =>
+    request<MarketSchedule>(`/market-schedules/${encodeURIComponent(symbol)}`, {
+      method: 'PUT',
+      body: JSON.stringify(schedule),
+    }),
+  deleteMarketSchedule: (symbol: string) =>
+    request<void>(`/market-schedules/${encodeURIComponent(symbol)}`, { method: 'DELETE' }),
+  alertRules: () => request<AlertRule[]>('/alert-rules'),
+  createAlertRule: (rule: AlertRuleWrite) =>
+    request<AlertRule>('/alert-rules', { method: 'POST', body: JSON.stringify(rule) }),
+  setAlertRuleEnabled: (id: number, enabled: boolean) =>
+    request<AlertRule>(`/alert-rules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  deleteAlertRule: (id: number) =>
+    request<void>(`/alert-rules/${id}`, { method: 'DELETE' }),
   state: (symbol: string) => request<Snapshot>(`/state/${encodeURIComponent(symbol)}`),
-  setups: (symbol: string) => request<Setup[]>(`/setups?symbol=${encodeURIComponent(symbol)}`),
+  setups: (symbol?: string) => request<Setup[]>(
+    `/setups?limit=500${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ''}`,
+  ),
+  candles: (symbol: string, timeframe: string, limit = 1000) =>
+    request<Candle[]>(`/candles/${encodeURIComponent(symbol)}/${timeframe}?limit=${limit}`),
+  currentStorylines: (symbol: string) =>
+    request<Record<'MN1' | 'W1' | 'D1', StorylineLifecycle | null> & { price_source: string }>(
+      `/storylines/${encodeURIComponent(symbol)}`,
+    ),
+  storylineHistory: (symbol: string) =>
+    request<StorylineLifecycle[]>(`/storylines/${encodeURIComponent(symbol)}/history`),
   alerts: () => request<SystemAlert[]>('/alerts'),
   deals: () => request<ImportedTrade[]>('/deals'),
   assignDeal: (trade_key: string, user_id: number | null) =>

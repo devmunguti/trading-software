@@ -8,20 +8,24 @@ import re
 import secrets
 from binascii import Error as Base64Error
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import Settings, get_settings
-from .db import (AlertRow, DealAssignment, DealRow, JournalEntry, SessionLocal, SetupRow,
+from .db import (AlertDeliveryRow, AlertRow, Candle, DealAssignment, DealRow, JournalEntry,
+                 AlertRuleRow, MarketScheduleRow, QuoteRow, SessionLocal, SetupRow, StorylineRow,
                  SymbolMeta, WebLoginAttempt, WebSession, WebUser)
-from .service import snapshot
+from .market_hours import feed_freshness
+from .service import refresh_storyline_history, snapshot
+from .storylines import storyline_payload
 
 router = APIRouter(prefix="/api/web", tags=["web"])
 SESSION_COOKIE = "snr_session"
@@ -86,6 +90,111 @@ class JournalPayload(BaseModel):
         if self.closed_at is not None and self.closed_at < self.opened_at:
             raise ValueError("closed_at must not be earlier than opened_at")
         return self
+
+
+class MarketSchedulePayload(BaseModel):
+    timezone: str = Field(min_length=1, max_length=64)
+    weekdays: list[int] = Field(min_length=1, max_length=7)
+    open_time: str = Field(pattern=r"^\d{2}:\d{2}$")
+    close_time: str = Field(pattern=r"^\d{2}:\d{2}$")
+    holidays: list[str] = Field(default_factory=list, max_length=200)
+    stale_after_minutes: int = Field(default=120, ge=5, le=1440)
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("timezone must be a valid IANA timezone") from error
+        return value
+
+    @field_validator("weekdays")
+    @classmethod
+    def _valid_weekdays(cls, value: list[int]) -> list[int]:
+        if any(day < 0 or day > 6 for day in value) or len(set(value)) != len(value):
+            raise ValueError("weekdays must be unique values from 0 (Monday) to 6 (Sunday)")
+        return value
+
+    @field_validator("open_time", "close_time")
+    @classmethod
+    def _valid_time(cls, value: str) -> str:
+        try:
+            time.fromisoformat(value)
+        except ValueError as error:
+            raise ValueError("time must use 24-hour HH:MM format") from error
+        return value
+
+    @field_validator("holidays")
+    @classmethod
+    def _valid_holidays(cls, value: list[str]) -> list[str]:
+        try:
+            for item in value:
+                if date.fromisoformat(item).isoformat() != item:
+                    raise ValueError("holiday dates must use YYYY-MM-DD format")
+        except ValueError as error:
+            raise ValueError("holiday dates must use YYYY-MM-DD format") from error
+        if len(set(value)) != len(value):
+            raise ValueError("holiday dates must be unique")
+        return value
+
+
+class AlertRulePayload(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    kind: Literal[
+        "new_storyline", "level_distance", "target_distance", "setup_grade", "aligned", "killzone_open",
+    ]
+    enabled: bool = True
+    channels: list[Literal["email", "sms", "browser_push"]] = Field(min_length=1, max_length=3)
+    threshold_pips: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    minimum_grade: Literal["C", "B", "A", "A+"] | None = None
+    quiet_start: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    quiet_end: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    cooldown_minutes: int = Field(default=60, ge=1, le=1440)
+
+    @field_validator("channels")
+    @classmethod
+    def _unique_channels(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("channels must be unique")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_rule_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("timezone must be a valid IANA timezone") from error
+        return value
+
+    @field_validator("quiet_start", "quiet_end")
+    @classmethod
+    def _valid_quiet_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        try:
+            time.fromisoformat(value)
+        except ValueError as error:
+            raise ValueError("quiet hours must use 24-hour HH:MM format") from error
+        return value
+
+    @model_validator(mode="after")
+    def _valid_conditions(self):
+        if self.kind in ("level_distance", "target_distance") and self.threshold_pips is None:
+            raise ValueError("distance rules require threshold_pips")
+        if self.kind == "setup_grade" and self.minimum_grade is None:
+            raise ValueError("setup-grade rules require minimum_grade")
+        if (self.quiet_start is None) != (self.quiet_end is None):
+            raise ValueError("set both quiet_start and quiet_end, or neither")
+        if self.quiet_start == self.quiet_end and self.quiet_start is not None:
+            raise ValueError("quiet_start and quiet_end must differ")
+        return self
+
+
+class AlertRuleEnabledPayload(BaseModel):
+    enabled: bool
 
 
 @dataclass(frozen=True)
@@ -419,9 +528,68 @@ def change_password(payload: PasswordChangePayload, principal: Principal = Depen
 
 @router.get("/symbols")
 def web_symbols(_principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
-    return [{"symbol": row.symbol, "pip": row.pip, "digits": row.digits, "utc_offset": row.utc_offset,
-             "last_live_received_at": _iso_utc(row.last_live_received_at)}
-            for row in db.scalars(select(SymbolMeta).order_by(SymbolMeta.symbol))]
+    schedules = {row.symbol: _schedule_dict(row) for row in db.scalars(select(MarketScheduleRow))}
+    result = []
+    for row in db.scalars(select(SymbolMeta).order_by(SymbolMeta.symbol)):
+        received_at = row.last_quote_received_at or row.last_live_received_at
+        freshness = feed_freshness(schedules.get(row.symbol), received_at)
+        result.append({
+            "symbol": row.symbol, "pip": row.pip, "digits": row.digits, "utc_offset": row.utc_offset,
+            "last_live_received_at": _iso_utc(row.last_live_received_at),
+            "last_quote_received_at": _iso_utc(row.last_quote_received_at),
+            "feed_received_at": _iso_utc(received_at), **freshness,
+        })
+    return result
+
+
+def _schedule_dict(row: MarketScheduleRow) -> dict:
+    return {
+        "timezone": row.timezone, "weekdays": json.loads(row.weekdays), "open_time": row.open_time,
+        "close_time": row.close_time, "holidays": json.loads(row.holidays),
+        "stale_after_minutes": row.stale_after_minutes,
+    }
+
+
+@router.get("/market-schedules")
+def web_market_schedules(_principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
+    return [{
+        "symbol": row.symbol, **_schedule_dict(row),
+    } for row in db.scalars(select(MarketScheduleRow).order_by(MarketScheduleRow.symbol))]
+
+
+@router.put("/market-schedules/{symbol}")
+def save_market_schedule(symbol: str, payload: MarketSchedulePayload,
+                         _principal: Principal = Depends(_require_csrf), db: Session = Depends(_get_db)):
+    if db.get(SymbolMeta, symbol) is None:
+        raise HTTPException(status_code=404, detail="Unknown symbol")
+    row = db.get(MarketScheduleRow, symbol)
+    if row is None:
+        row = MarketScheduleRow(symbol=symbol)
+        db.add(row)
+    row.timezone = payload.timezone
+    row.weekdays = json.dumps(sorted(payload.weekdays))
+    row.open_time, row.close_time = payload.open_time, payload.close_time
+    row.holidays = json.dumps(payload.holidays)
+    row.stale_after_minutes = payload.stale_after_minutes
+    db.commit()
+    return {"symbol": symbol, **_schedule_dict(row)}
+
+
+@router.delete("/market-schedules/{symbol}", status_code=204)
+def delete_market_schedule(symbol: str, _principal: Principal = Depends(_require_csrf), db: Session = Depends(_get_db)):
+    row = db.get(MarketScheduleRow, symbol)
+    if row is not None:
+        db.delete(row)
+        db.commit()
+    return Response(status_code=204)
+
+
+@router.get("/quotes")
+def web_quotes(_principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
+    return [{
+        "symbol": row.symbol, "observed_t": row.observed_t, "bid": row.bid, "ask": row.ask,
+        "utc_offset": row.utc_offset, "received_at": _iso_utc(row.received_at),
+    } for row in db.scalars(select(QuoteRow).order_by(QuoteRow.symbol))]
 
 
 @router.get("/state/{symbol}")
@@ -432,24 +600,164 @@ def web_state(symbol: str, _principal: Principal = Depends(_get_principal),
     return snapshot(db, symbol, cfg)
 
 
+@router.get("/candles/{symbol}/{timeframe}")
+def web_candles(symbol: str, timeframe: Literal["H1", "H4", "D1", "W1", "MN1"],
+                limit: int = Query(default=1000, ge=1, le=5000),
+                from_t: int | None = None, to_t: int | None = None,
+                _principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
+    if db.get(SymbolMeta, symbol) is None:
+        raise HTTPException(status_code=404, detail="Unknown symbol")
+    if from_t is not None and to_t is not None and from_t > to_t:
+        raise HTTPException(status_code=422, detail="from_t must not be later than to_t")
+    query = select(Candle).where(Candle.symbol == symbol, Candle.tf == timeframe)
+    if from_t is not None:
+        query = query.where(Candle.t >= from_t)
+    if to_t is not None:
+        query = query.where(Candle.t <= to_t)
+    rows = db.scalars(query.order_by(Candle.t.desc()).limit(limit)).all()
+    return [
+        {"time": row.t, "open": row.o, "high": row.h, "low": row.l, "close": row.c, "volume": row.v}
+        for row in reversed(rows)
+    ]
+
+
+@router.get("/storylines/{symbol}")
+def web_current_storylines(symbol: str, _principal: Principal = Depends(_get_principal),
+                           db: Session = Depends(_get_db), cfg: Settings = Depends(get_settings)):
+    if db.get(SymbolMeta, symbol) is None:
+        raise HTTPException(status_code=404, detail="Unknown symbol")
+    bars = refresh_storyline_history(db, symbol, cfg)
+    db.commit()
+    price = bars["H1"][-1].c if bars["H1"] else (bars["H4"][-1].c if bars["H4"] else None)
+    rows = db.scalars(
+        select(StorylineRow).where(StorylineRow.symbol == symbol, StorylineRow.ended_t.is_(None))
+    ).all()
+    by_tf = {row.tf: storyline_payload(db, row, price) for row in rows}
+    return {
+        tf: by_tf.get(tf) for tf in ("MN1", "W1", "D1")
+    } | {"price_source": "last_completed_candle"}
+
+
+@router.get("/storylines/{symbol}/history")
+def web_storyline_history(symbol: str, timeframe: Literal["MN1", "W1", "D1"] | None = None,
+                          limit: int = Query(default=100, ge=1, le=500),
+                          _principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db),
+                          cfg: Settings = Depends(get_settings)):
+    if db.get(SymbolMeta, symbol) is None:
+        raise HTTPException(status_code=404, detail="Unknown symbol")
+    bars = refresh_storyline_history(db, symbol, cfg)
+    db.commit()
+    price = bars["H1"][-1].c if bars["H1"] else (bars["H4"][-1].c if bars["H4"] else None)
+    query = select(StorylineRow).where(StorylineRow.symbol == symbol)
+    if timeframe is not None:
+        query = query.where(StorylineRow.tf == timeframe)
+    rows = db.scalars(query.order_by(StorylineRow.start_t.desc()).limit(limit)).all()
+    return [storyline_payload(db, row, price) for row in rows]
+
+
 @router.get("/setups")
-def web_setups(symbol: str | None = None, limit: int = 50,
+def web_setups(symbol: str | None = None, limit: int = 500,
                _principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
     query = select(SetupRow).order_by(SetupRow.id.desc()).limit(min(max(limit, 1), 500))
     if symbol:
         query = query.where(SetupRow.symbol == symbol)
     return [{"id": row.id, "symbol": row.symbol, "side": row.side, "entry": row.entry, "sl": row.sl,
-             "tp": row.tp, "rr": row.rr, "status": row.status, "sl_stage": row.sl_stage,
-             "grade": row.grade, "detail": json.loads(row.detail)} for row in db.scalars(query)]
+             "initial_sl": row.initial_sl, "tp": row.tp, "rr": row.rr, "status": row.status,
+             "sl_stage": row.sl_stage, "result_price": row.result_price, "result_r": row.result_r,
+             "grade": row.grade, "h4_t": row.h4_t, "expiry_t": row.expiry_t,
+             "created_at": _iso_utc(row.created_at), "detail": json.loads(row.detail)}
+             for row in db.scalars(query)]
 
 
 @router.get("/alerts")
 def web_alerts(limit: int = 30, _principal: Principal = Depends(_get_principal),
                db: Session = Depends(_get_db)):
-    query = (select(AlertRow).where(AlertRow.kind.in_(("storyline", "setup", "brief", "killzone")))
+    query = (select(AlertRow).where(AlertRow.kind.in_(("storyline", "setup", "brief", "killzone", "rule")))
              .order_by(AlertRow.id.desc()).limit(min(max(limit, 1), 100)))
-    return [{"id": row.id, "kind": row.kind, "symbol": row.symbol, "title": row.title,
-             "body": row.body, "created_at": _iso_utc(row.created_at)} for row in db.scalars(query)]
+    result = []
+    for row in db.scalars(query):
+        deliveries = db.scalars(
+            select(AlertDeliveryRow).where(AlertDeliveryRow.alert_id == row.id)
+            .order_by(AlertDeliveryRow.channel)
+        ).all()
+        result.append({
+            "id": row.id, "kind": row.kind, "symbol": row.symbol, "title": row.title,
+            "body": row.body, "created_at": _iso_utc(row.created_at),
+            "deliveries": [{
+                "channel": item.channel, "status": item.status, "attempts": item.attempts,
+                "last_error": item.last_error, "updated_at": _iso_utc(item.updated_at),
+            } for item in deliveries],
+        })
+    return result
+
+
+def _alert_rule_json(rule: AlertRuleRow) -> dict:
+    return {
+        "id": rule.id, "symbol": rule.symbol, "kind": rule.kind, "enabled": rule.enabled,
+        "channels": json.loads(rule.channels), "threshold_pips": rule.threshold_pips,
+        "minimum_grade": rule.minimum_grade, "quiet_start": rule.quiet_start,
+        "quiet_end": rule.quiet_end, "timezone": rule.timezone,
+        "cooldown_minutes": rule.cooldown_minutes,
+    }
+
+
+@router.get("/alert-rules")
+def list_alert_rules(principal: Principal = Depends(_get_principal), db: Session = Depends(_get_db)):
+    rules = db.scalars(
+        select(AlertRuleRow).where(AlertRuleRow.owner_id == principal.user.id)
+        .order_by(AlertRuleRow.symbol, AlertRuleRow.kind)
+    )
+    return [_alert_rule_json(rule) for rule in rules]
+
+
+@router.post("/alert-rules", status_code=201)
+def create_alert_rule(payload: AlertRulePayload, principal: Principal = Depends(_require_csrf),
+                      db: Session = Depends(_get_db)):
+    if db.get(SymbolMeta, payload.symbol) is None:
+        raise HTTPException(status_code=404, detail="Unknown symbol")
+    rule = AlertRuleRow(
+        owner_id=principal.user.id,
+        symbol=payload.symbol,
+        kind=payload.kind,
+        enabled=payload.enabled,
+        channels=json.dumps(payload.channels),
+        threshold_pips=payload.threshold_pips,
+        minimum_grade=payload.minimum_grade,
+        quiet_start=payload.quiet_start,
+        quiet_end=payload.quiet_end,
+        timezone=payload.timezone,
+        cooldown_minutes=payload.cooldown_minutes,
+    )
+    db.add(rule)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A rule of this type already exists for that symbol")
+    db.refresh(rule)
+    return _alert_rule_json(rule)
+
+
+@router.patch("/alert-rules/{rule_id}")
+def set_alert_rule_enabled(rule_id: int, payload: AlertRuleEnabledPayload,
+                           principal: Principal = Depends(_require_csrf), db: Session = Depends(_get_db)):
+    rule = db.get(AlertRuleRow, rule_id)
+    if rule is None or rule.owner_id != principal.user.id:
+        raise HTTPException(status_code=404, detail="Alert rule not found")
+    rule.enabled = payload.enabled
+    db.commit()
+    return _alert_rule_json(rule)
+
+
+@router.delete("/alert-rules/{rule_id}", status_code=204)
+def delete_alert_rule(rule_id: int, principal: Principal = Depends(_require_csrf),
+                      db: Session = Depends(_get_db)):
+    rule = db.get(AlertRuleRow, rule_id)
+    if rule is None or rule.owner_id != principal.user.id:
+        raise HTTPException(status_code=404, detail="Alert rule not found")
+    db.delete(rule)
+    db.commit()
+    return Response(status_code=204)
 
 
 def _trade_key(deal: DealRow) -> str:

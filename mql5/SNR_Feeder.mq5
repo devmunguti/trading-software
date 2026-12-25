@@ -17,8 +17,8 @@
 //+------------------------------------------------------------------+
 
 #property copyright "SNR Storylines"
-#property version   "1.02"
-#property description "Automatic MT5 Market Watch candle and deal feeder."
+#property version   "1.03"
+#property description "Read-only MT5 Market Watch candle, quote, and deal feeder."
 
 //+------------------------------------------------------------------+
 //| INPUT SETTINGS                                                   |
@@ -31,6 +31,7 @@ input int InpTimerSec       = 5;        // Processing interval
 input int InpTimeoutMs      = 30000;    // HTTP timeout
 input int InpChunkBars      = 400;      // Candles per HTTP request
 input int InpMaxLiveBars    = 8;        // Maximum bars considered live
+input int InpQuoteIntervalSec = 30;     // Current bid/ask upload interval
 
 // Historical candles per timeframe
 
@@ -65,6 +66,8 @@ int             g_hist[TF_COUNT];
 string          g_base = "";
 
 datetime        g_nextTry = 0;
+
+datetime        g_lastQuoteUpload = 0;
 
 bool            g_pinged = false;
 
@@ -197,7 +200,8 @@ int OnInit()
    if(InpTimerSec < 1 ||
       InpTimeoutMs < 1000 ||
       InpChunkBars < 1 ||
-      InpMaxLiveBars < 0)
+      InpMaxLiveBars < 0 ||
+      InpQuoteIntervalSec < 5)
    {
       Print("ERROR: Invalid EA configuration.");
 
@@ -392,6 +396,15 @@ void OnTimer()
       ok = ProcessDeals();
    }
 
+   if(ok && (g_lastQuoteUpload == 0 ||
+             TimeLocal() - g_lastQuoteUpload >= InpQuoteIntervalSec))
+   {
+      ok = ProcessQuotes();
+
+      if(ok)
+         g_lastQuoteUpload = TimeLocal();
+   }
+
    // Handle errors
 
    if(!ok)
@@ -406,6 +419,67 @@ void OnTimer()
    {
       g_nextTry = 0;
    }
+}
+
+//+------------------------------------------------------------------+
+//| SEND CURRENT MARKET WATCH BID/ASK QUOTES                         |
+//+------------------------------------------------------------------+
+
+bool ProcessQuotes()
+{
+   string quotes = "";
+   int count = 0;
+
+   for(int s = 0; s < ArraySize(g_symbols); s++)
+   {
+      string symbol = g_symbols[s];
+      MqlTick tick;
+
+      if(!SymbolInfoTick(symbol, tick) || tick.time <= 0 ||
+         tick.bid <= 0 || tick.ask < tick.bid)
+      {
+         continue;
+      }
+
+      int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+      double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+
+      if(count > 0)
+         quotes += ",";
+
+      quotes +=
+         "{\"symbol\":\"" + symbol +
+         "\",\"time\":" + IntegerToString((long)tick.time) +
+         ",\"bid\":" + DoubleToString(tick.bid, digits) +
+         ",\"ask\":" + DoubleToString(tick.ask, digits) +
+         ",\"point\":" + DoubleToString(point, 8) +
+         ",\"digits\":" + IntegerToString(digits) +
+         "}";
+      count++;
+   }
+
+   if(count == 0)
+      return true;
+
+   long offset = (long)(TimeTradeServer() - TimeGMT());
+   string body =
+      "{\"server_time\":" + IntegerToString((long)TimeTradeServer()) +
+      ",\"server_utc_offset\":" + IntegerToString(offset) +
+      ",\"quotes\":[" + quotes + "]}";
+   string response;
+   int code = HttpCall("POST", "/api/ingest/quotes", body, response);
+
+   if(code < 200 || code >= 300)
+   {
+      PrintFormat(
+         "SNR_Feeder: Quote upload failed. HTTP=%d Response=%s",
+         code,
+         StringSubstr(response, 0, 200)
+      );
+      return false;
+   }
+
+   return true;
 }
 
 //+------------------------------------------------------------------+

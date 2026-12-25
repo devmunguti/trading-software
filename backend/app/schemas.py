@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class BarsPayload(BaseModel):
@@ -41,3 +41,24 @@ class DealsPayload(BaseModel):
     server_time: int
     server_utc_offset: int = 0
     deals: list[DealIn]
+
+
+class QuoteIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    time: int = Field(gt=0)
+    bid: float = Field(gt=0, allow_inf_nan=False)
+    ask: float = Field(gt=0, allow_inf_nan=False)
+    point: float = Field(gt=0, allow_inf_nan=False)
+    digits: int = Field(ge=0, le=12)
+
+    @model_validator(mode="after")
+    def _valid_spread(self):
+        if self.ask < self.bid:
+            raise ValueError("ask must not be below bid")
+        return self
+
+
+class QuotesPayload(BaseModel):
+    server_time: int = Field(gt=0)
+    server_utc_offset: int = Field(ge=-86400, le=86400)
+    quotes: list[QuoteIn] = Field(min_length=1, max_length=1000)

@@ -1,4 +1,5 @@
 import random
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -6,11 +7,15 @@ from fastapi.testclient import TestClient
 
 from app import notify
 from app.config import Settings
-from app.db import Base, DealRow, SessionLocal, SetupRow, SymbolMeta, engine
+from app.db import (AlertDeliveryRow, AlertRow, AlertRuleRow, Base, DealRow, QuoteRow,
+                    SessionLocal, SetupRow, SymbolMeta, WebUser, engine)
+from app.alert_rules import trigger_rules
+from app.deliveries import deliver_due
 from app.engine.types import Bar
 from app.main import app
 from app.messages import storyline_msg
 from app.service import _apply_storyline_target, _update_setups
+from conftest import reset_database
 
 H = 3600
 SECS = {"H1": H, "H4": 4 * H, "D1": 86400, "W1": 7 * 86400, "MN1": 30 * 86400}
@@ -31,10 +36,11 @@ def series(tf, n, seed=1):
 
 @pytest.fixture()
 def client(monkeypatch):
-    Base.metadata.drop_all(engine)
+    reset_database()
     sent = []
     monkeypatch.setattr(notify, "send_email", lambda cfg, s, b: sent.append(("email", s)) or True)
     monkeypatch.setattr(notify, "send_sms", lambda cfg, t: sent.append(("sms", t)) or True)
+    monkeypatch.setattr(notify, "configured", lambda cfg, channel: True)
     with TestClient(app) as c:
         c.sent = sent
         yield c
@@ -91,6 +97,100 @@ def test_deal_warnings(client):
     assert r.status_code == 200
     titles = [s for k, s in client.sent if k == "email"]
     assert any("Trade limit" in t for t in titles) and any("losses in a row" in t for t in titles)
+
+
+def test_quote_ingest_validates_prices_and_does_not_rewind_observed_quote(client):
+    payload = {
+        "server_time": 1_700_000_100,
+        "server_utc_offset": 7200,
+        "quotes": [{
+            "symbol": "EURUSD", "time": 1_700_000_100, "bid": 1.1, "ask": 1.1002,
+            "point": 0.00001, "digits": 5,
+        }],
+    }
+    first = client.post("/api/ingest/quotes", json=payload, headers=KEY)
+    assert first.status_code == 200 and first.json() == {"stored": 1}
+
+    older = {**payload, "quotes": [{**payload["quotes"][0], "time": 1_700_000_000, "bid": 1.0, "ask": 1.1}]}
+    assert client.post("/api/ingest/quotes", json=older, headers=KEY).status_code == 200
+    invalid = {**payload, "quotes": [{**payload["quotes"][0], "ask": 1.09}]}
+    assert client.post("/api/ingest/quotes", json=invalid, headers=KEY).status_code == 422
+
+    with SessionLocal() as session:
+        quote = session.get(QuoteRow, "EURUSD")
+        assert (quote.observed_t, quote.bid, quote.ask) == (1_700_000_100, 1.1, 1.1002)
+
+
+def test_failed_alert_delivery_retries_and_records_final_status(client, monkeypatch):
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        alert = AlertRow(key="retry-me", kind="setup", symbol="EURUSD", title="Setup", body="Body")
+        session.add(alert)
+        session.flush()
+        delivery = AlertDeliveryRow(
+            alert_id=alert.id, channel="email", payload="", status="pending",
+            attempts=0, next_attempt_at=now - timedelta(seconds=1), updated_at=now,
+        )
+        session.add(delivery)
+        session.commit()
+        delivery_id = delivery.id
+
+    outcomes = iter([False, True])
+    monkeypatch.setattr(notify, "configured", lambda cfg, channel: True)
+    monkeypatch.setattr(notify, "send_channel", lambda *args: next(outcomes))
+    cfg = Settings(_env_file=None)
+    assert deliver_due(cfg) == {"delivered": 0, "failed": 0}
+    with SessionLocal() as session:
+        delivery = session.get(AlertDeliveryRow, delivery_id)
+        assert delivery.status == "pending" and delivery.attempts == 1
+        delivery.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    assert deliver_due(cfg) == {"delivered": 1, "failed": 0}
+    with SessionLocal() as session:
+        delivery = session.get(AlertDeliveryRow, delivery_id)
+        assert delivery.status == "delivered" and delivery.attempts == 2
+
+
+def test_alert_rules_apply_grade_threshold_quiet_hours_and_cooldown(client):
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    with SessionLocal() as session:
+        owner = WebUser(email="rules@example.com", password_hash="unused", role="trader")
+        session.add(owner)
+        session.flush()
+        rule = AlertRuleRow(
+            owner_id=owner.id, symbol="EURUSD", kind="setup_grade", enabled=True,
+            channels='["email"]', minimum_grade="B", timezone="UTC", cooldown_minutes=60,
+        )
+        session.add(rule)
+        session.commit()
+        rule_id = rule.id
+
+    cfg = Settings(_env_file=None)
+    with SessionLocal() as session:
+        assert trigger_rules(
+            session, symbol="EURUSD", kind="setup_grade", event_key="low",
+            title="Low grade", body="not enough", grade="C", cfg=cfg, now=now,
+        ) == []
+        keys = trigger_rules(
+            session, symbol="EURUSD", kind="setup_grade", event_key="first",
+            title="Qualifying setup", body="system result", grade="A", cfg=cfg, now=now,
+        )
+        assert len(keys) == 1
+        session.commit()
+
+    with SessionLocal() as session:
+        assert trigger_rules(
+            session, symbol="EURUSD", kind="setup_grade", event_key="second",
+            title="Another setup", body="cooldown", grade="A+", cfg=cfg, now=now,
+        ) == []
+        rule = session.get(AlertRuleRow, rule_id)
+        rule.cooldown_until = now - timedelta(seconds=1)
+        session.commit()
+        assert len(trigger_rules(
+            session, symbol="EURUSD", kind="setup_grade", event_key="second",
+            title="Another setup", body="after cooldown", grade="A+", cfg=cfg, now=now,
+        )) == 1
 
 
 def test_test_notify(client):
@@ -153,6 +253,25 @@ def test_stop_management_alerts_and_persists_both_levels(client):
         assert row.sl == 105 and row.sl_stage == 2
         assert _update_setups(session, "XAUUSD", [Bar(8200, 109, 116, 106, 115)],
                               Settings(_env_file=None)) == []
+
+
+def test_setup_outcome_r_uses_initial_risk_and_advisory_stop_stage(client):
+    with SessionLocal() as session:
+        trailed = SetupRow(
+            symbol="XAUUSD", side="buy", h4_t=0, entry=100, sl=105, initial_sl=90, tp=120,
+            rr=2, expiry_t=20000, status="touched", touched_t=1000, sl_stage=2, detail="{}",
+        )
+        target = SetupRow(
+            symbol="EURUSD", side="sell", h4_t=0, entry=1.2, sl=1.3, initial_sl=1.3, tp=1.0,
+            rr=2, expiry_t=20000, status="touched", touched_t=1000, detail="{}",
+        )
+        session.add_all([trailed, target])
+        _update_setups(session, "XAUUSD", [Bar(4600, 110, 121, 104, 115)], Settings(_env_file=None))
+        _update_setups(session, "EURUSD", [Bar(4600, 1.2, 1.31, 0.99, 1.05)], Settings(_env_file=None))
+        session.flush()
+
+        assert (trailed.status, trailed.result_price, trailed.result_r) == ("sl", 105, 0.5)
+        assert (target.status, target.result_price, target.result_r) == ("sl", 1.3, -1.0)
 
 
 def test_closed_trade_email_waits_for_full_position_close(client):

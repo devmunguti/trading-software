@@ -7,9 +7,10 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from .alert_rules import trigger_rules
 from .config import KILLZONES, resolve_pip
-from .db import (AlertRow, DealRow, SetupRow, StorylineEventRow, SymbolMeta, load_bars,
-                 upsert_candles)
+from .db import (AlertDeliveryRow, AlertRow, DealRow, SetupRow, StorylineEventRow,
+                 StorylineRow, StorylineTargetRow, SymbolMeta, load_bars, upsert_candles)
 from .engine.levels import LevelBook
 from .engine.setup import detect_confirmation
 from .engine.storyline import events_for
@@ -17,6 +18,8 @@ from .engine.types import LOWER_TF, TF_SECONDS, Bar, fmt_server
 from .messages import (brief_msg, setup_msg, sl_update_msg, status_msg, storyline_msg,
                        trade_closed_msg, warning_msg)
 from .notify import Message
+from . import notify
+from .storylines import sync_storylines, update_quote_targets
 
 LIMITS = {"MN1": 120, "W1": 320, "D1": 700, "H4": 1600, "H1": 2600}
 
@@ -69,7 +72,8 @@ def guidance(events: dict) -> list[str]:
 def _ev(e) -> dict | None:
     if not e:
         return None
-    return {"direction": e.direction, "since": fmt_server(e.effective_t), "level": round(e.level_price, 5),
+    return {"direction": e.direction, "since": fmt_server(e.effective_t), "since_t": e.effective_t,
+            "level": round(e.level_price, 5),
             "strength": e.strength, "candle": fmt_server(e.candle_t)}
 
 
@@ -116,13 +120,29 @@ def snapshot(session, symbol: str, cfg, bars=None, events=None) -> dict:
     }
 
 
-def _record(session, msgs: list[Message]) -> list[Message]:
+def _record(session, msgs: list[Message], cfg) -> list[Message]:
     fresh = []
     for m in msgs:
-        if session.execute(select(AlertRow.id).where(AlertRow.key == m.key)).first():
+        if session.bind.dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert
+        statement = insert(AlertRow).values(
+            key=m.key, kind=m.kind, symbol=m.symbol, title=m.title[:200], body=m.body,
+        ).on_conflict_do_nothing(index_elements=["key"])
+        if session.execute(statement).rowcount == 0:
             continue
-        session.add(AlertRow(key=m.key, kind=m.kind, symbol=m.symbol, title=m.title[:200], body=m.body))
-        session.flush()
+        alert = session.scalar(select(AlertRow).where(AlertRow.key == m.key))
+        if alert is None:
+            raise RuntimeError("Inserted alert could not be loaded")
+        for channel in notify.enabled_channels(cfg, m.kind):
+            session.add(AlertDeliveryRow(
+                alert_id=alert.id,
+                channel=channel,
+                payload=m.title if channel == "email" else m.sms,
+                status="pending" if notify.configured(cfg, channel) else "unconfigured",
+                last_error=None if notify.configured(cfg, channel) else "Delivery channel is not configured",
+            ))
         fresh.append(m)
     return fresh
 
@@ -149,7 +169,7 @@ def ingest_bars(session, p, cfg) -> tuple[dict, list[Message]]:
     if not p.final:
         return info, []
     msgs = analyse(session, p.symbol, p.tf, p.backfill, cfg, pip, p.server_utc_offset)
-    msgs = _record(session, msgs)
+    msgs = _record(session, msgs, cfg)
     session.commit()
     info["analysed"] = True
     info["alerts"] = [m.key for m in msgs]
@@ -162,7 +182,38 @@ def analyse(session, symbol: str, tf: str, backfill: bool, cfg, pip: float, offs
     events = None
     if tf in ("MN1", "W1", "D1", "H4"):
         events = compute_storylines(bars, cfg)
+        existing_events = {
+            (row.tf, row.direction, row.trigger_t)
+            for row in session.scalars(
+                select(StorylineEventRow).where(StorylineEventRow.symbol == symbol)
+            )
+        }
         msgs += _store_events(session, symbol, events, bars, backfill)
+        sync_storylines(session, symbol, bars, cfg)
+        if not backfill:
+            for event_tf, event_list in events.items():
+                lower = LOWER_TF[event_tf]
+                newest_lower = bars[lower][-1].t if bars[lower] else 0
+                for event in event_list:
+                    event_key = (event_tf, event.direction, event.trigger_t)
+                    if event_key in existing_events or event.trigger_t < newest_lower - 2 * TF_SECONDS[lower]:
+                        continue
+                    trigger_rules(
+                        session, symbol=symbol, kind="new_storyline",
+                        event_key=f"{event_tf}:{event.direction}:{event.trigger_t}",
+                        title=f"New {event_tf} {event.direction} storyline · {symbol}",
+                        body=f"A {event_tf} {event.direction} storyline was identified at {event.level_price:.5f}.",
+                        cfg=cfg,
+                    )
+            directions = [_dir(events, timeframe) for timeframe in ("MN1", "W1", "D1")]
+            if len(directions) == 3 and directions[0] and len(set(directions)) == 1:
+                key = ":".join(str(events[timeframe][-1].effective_t) for timeframe in ("MN1", "W1", "D1"))
+                trigger_rules(
+                    session, symbol=symbol, kind="aligned", event_key=key,
+                    title=f"Monthly, weekly, and daily aligned · {symbol}",
+                    body=f"All three active storylines are {directions[0]}.",
+                    cfg=cfg,
+                )
     if tf == "H4" and not backfill and events is not None:
         setup, checks = detect_confirmation(h4=bars["H4"], h1=bars["H1"], d1=bars["D1"], daily_dir=_dir(events, "D1"),
                                             weekly_dir=_dir(events, "W1"), pip=pip, utc_offset=offset, cfg=cfg)
@@ -171,16 +222,88 @@ def analyse(session, symbol: str, tf: str, backfill: bool, cfg, pip: float, offs
             exists = session.execute(select(SetupRow.id).where(
                 SetupRow.symbol == symbol, SetupRow.h4_t == setup["h4_t"], SetupRow.side == setup["side"])).first()
             if not exists:
-                session.add(SetupRow(symbol=symbol, side=setup["side"], h4_t=setup["h4_t"], entry=setup["entry"],
-                                     sl=setup["sl"], tp=setup["tp"], rr=setup["rr"], expiry_t=setup["expiry_t"],
-                                     grade=setup["grade"], detail=json.dumps({"setup": setup, "checks": checks})))
+                row = SetupRow(symbol=symbol, side=setup["side"], h4_t=setup["h4_t"], entry=setup["entry"],
+                               sl=setup["sl"], initial_sl=setup["sl"], tp=setup["tp"], rr=setup["rr"],
+                               expiry_t=setup["expiry_t"], grade=setup["grade"],
+                               detail=json.dumps({"setup": setup, "checks": checks}))
+                session.add(row)
+                session.flush()
                 msgs.append(setup_msg(symbol, setup, checks))
+                trigger_rules(
+                    session, symbol=symbol, kind="setup_grade", event_key=str(row.id),
+                    title=f"Setup grade {row.grade} · {symbol}",
+                    body=f"The system created a {row.side} setup candidate at {row.entry:.5f}. "
+                         "This is not an order or a confirmed fill.",
+                    grade=row.grade, cfg=cfg,
+                )
     if tf == "D1" and not backfill and cfg.daily_brief and bars["D1"]:
         snap = snapshot(session, symbol, cfg, bars, events or compute_storylines(bars, cfg))
         msgs.append(brief_msg(symbol, snap, f"brief:{symbol}:{bars['D1'][-1].t}"))
     if tf == "H1" and not backfill:
         msgs += _update_setups(session, symbol, bars["H1"], cfg)
     return msgs
+
+
+def refresh_storyline_history(session, symbol: str, cfg) -> dict[str, list[Bar]]:
+    bars = _bars(session, symbol)
+    events = compute_storylines(bars, cfg)
+    _store_events(session, symbol, events, bars, backfill=True)
+    sync_storylines(session, symbol, bars, cfg)
+    return bars
+
+
+def on_quote(session, symbol: str, bid: float, ask: float, observed_t: int, cfg) -> None:
+    bars = _bars(session, symbol)
+    meta = session.get(SymbolMeta, symbol)
+    if meta is None or meta.pip <= 0:
+        raise RuntimeError(f"Missing pip metadata for quote symbol {symbol}")
+    price = (bid + ask) / 2
+    update_quote_targets(session, symbol, bars, price, observed_t, cfg)
+
+    for tf in ("W1", "D1", "H4"):
+        if not bars[tf]:
+            continue
+        sig_window = cfg.storyline_sig_window if tf != "H4" else 1
+        include_oc = cfg.storyline_include_oc if tf != "H4" else True
+        book = LevelBook(tf, sig_window=sig_window, include_oc=include_oc)
+        book.run(bars[tf][-300:])
+        nearest = min(book.active(), key=lambda level: abs(level.price - price), default=None)
+        if nearest is None:
+            continue
+        distance = abs(nearest.price - price) / meta.pip
+        trigger_rules(
+            session, symbol=symbol, kind="level_distance",
+            event_key=f"{observed_t}:{tf}:{nearest.price:.8f}",
+            title=f"Price near {tf} {nearest.role} level · {symbol}",
+            body=f"Mid-price {price:.5f} is {distance:.1f} pips from a system-detected {tf} level at "
+                 f"{nearest.price:.5f}.",
+            distance_pips=distance, cfg=cfg,
+        )
+
+    active_targets = session.execute(
+        select(StorylineRow, StorylineTargetRow)
+        .join(StorylineTargetRow, StorylineTargetRow.storyline_id == StorylineRow.id)
+        .where(
+            StorylineRow.symbol == symbol,
+            StorylineRow.ended_t.is_(None),
+            StorylineTargetRow.status == "waiting",
+        )
+    ).all()
+    nearest_target = min(
+        active_targets,
+        key=lambda item: abs(item[1].price - price) if item[1].price is not None else float("inf"),
+        default=None,
+    )
+    if nearest_target and nearest_target[1].price is not None:
+        storyline, target = nearest_target
+        distance = abs(target.price - price) / meta.pip
+        trigger_rules(
+            session, symbol=symbol, kind="target_distance",
+            event_key=f"{observed_t}:{storyline.id}:{target.sequence}",
+            title=f"Price near {storyline.tf} target · {symbol}",
+            body=f"Mid-price {price:.5f} is {distance:.1f} pips from the saved target estimate at {target.price:.5f}.",
+            distance_pips=distance, cfg=cfg,
+        )
 
 
 def _apply_storyline_target(setup: dict, daily_events: list, pip: float) -> None:
@@ -246,9 +369,11 @@ def _update_setups(session, symbol, h1: list[Bar], cfg) -> list[Message]:
                 tp_hit = (b.l <= row.tp) if sell else (b.h >= row.tp)
                 if sl_hit:  # conservative when both hit inside one bar
                     row.status, row.closed_t = "sl", b.t
+                    _record_setup_result(row, row.sl)
                     break
                 if tp_hit:
                     row.status, row.closed_t = "tp", b.t
+                    _record_setup_result(row, row.tp)
                     break
                 distance = abs(row.tp - row.entry)
                 if distance == 0:
@@ -264,6 +389,17 @@ def _update_setups(session, symbol, h1: list[Bar], cfg) -> list[Message]:
                     row.sl = round(row.sl, 5)
                     msgs.append(sl_update_msg(symbol, row, 2, row.sl, 75))
     return msgs
+
+
+def _record_setup_result(row: SetupRow, result_price: float) -> None:
+    row.result_price = result_price
+    if row.initial_sl is None:
+        return
+    initial_risk = abs(row.entry - row.initial_sl)
+    if initial_risk == 0:
+        return
+    signed_move = result_price - row.entry if row.side == "buy" else row.entry - result_price
+    row.result_r = round(signed_move / initial_risk, 4)
 
 
 # ---------------------------------------------------------------- deals (rule-adherence warnings)
@@ -299,7 +435,7 @@ def ingest_deals(session, p, cfg) -> tuple[dict, list[Message]]:
                                     f"{streak} losses in a row - stop for today",
                                     f"{streak} consecutive losing trades. The course rule is to stop for the day "
                                     f"after {cfg.max_consecutive_losses} losses."))
-    msgs = _record(session, msgs)
+    msgs = _record(session, msgs, cfg)
     session.commit()
     return {"stored": len(new)}, msgs
 
@@ -347,8 +483,15 @@ def killzone_tick(session, cfg, now_utc: datetime | None = None) -> list[Message
             continue
         for sym in symbols:
             snap = snapshot(session, sym, cfg)
+            title = f"{label} starting - {sym}"
+            body = "\n".join(snap["guidance"])
             msgs.append(brief_msg(sym, snap, f"kz:{label}:{local.date()}:{sym}", kind="killzone",
-                                  heading=f"{label} starting - {sym}"))
-    msgs = _record(session, msgs)
+                                  heading=title))
+            trigger_rules(
+                session, symbol=sym, kind="killzone_open",
+                event_key=f"{label}:{local.date()}:{sym}", title=title, body=body, cfg=cfg,
+                now=now_utc,
+            )
+    msgs = _record(session, msgs, cfg)
     session.commit()
     return msgs

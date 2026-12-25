@@ -7,16 +7,18 @@ from pydantic import SecretStr
 from sqlalchemy import select
 
 from app.config import Settings, get_settings
-from app.db import Base, DealRow, SessionLocal, SymbolMeta, WebUser, engine
+from app.db import (AlertDeliveryRow, AlertRow, Candle, DealRow, QuoteRow,
+                    SessionLocal, StorylineEventRow, SymbolMeta, WebUser)
 from app.main import app
 from app.web import bootstrap_admin, bootstrap_single_user, hash_password, verify_password
+from conftest import reset_database
 
 TEST_PASSWORDS = {}
 
 
 @pytest.fixture()
 def client():
-    Base.metadata.drop_all(engine)
+    reset_database()
     with TestClient(app) as test_client:
         yield test_client
 
@@ -255,4 +257,121 @@ def test_symbol_receipt_timestamp_is_explicit_utc(client):
         "digits": 5,
         "utc_offset": 7200,
         "last_live_received_at": "2026-06-01T12:30:00Z",
+        "last_quote_received_at": None,
+        "feed_received_at": "2026-06-01T12:30:00Z",
+        "market_status": "unknown",
+        "feed_status": "unknown",
+        "age_minutes": None,
     }]
+
+
+def test_market_schedule_requires_csrf_and_controls_feed_freshness(client):
+    add_user("owner@example.com", "trader")
+    with SessionLocal() as db:
+        db.add(SymbolMeta(symbol="EURUSD", point=0.00001, digits=5, pip=0.0001))
+        db.commit()
+    session = sign_in(client, "owner@example.com")
+    schedule = {
+        "timezone": "America/New_York", "weekdays": [0, 1, 2, 3, 4],
+        "open_time": "09:30", "close_time": "16:00", "holidays": ["2026-06-01"],
+        "stale_after_minutes": 90,
+    }
+    path = "/api/web/market-schedules/EURUSD"
+    assert client.put(path, json=schedule).status_code == 403
+    saved = client.put(path, json=schedule, headers={"X-CSRF-Token": session["csrf_token"]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["holidays"] == ["2026-06-01"]
+    assert client.get("/api/web/market-schedules").json()[0]["timezone"] == "America/New_York"
+    assert client.delete(path, headers={"X-CSRF-Token": session["csrf_token"]}).status_code == 204
+
+
+def test_alert_history_includes_channel_delivery_status(client):
+    add_user("trader@example.com", "trader")
+    with SessionLocal() as db:
+        alert = AlertRow(key="delivery-history", kind="setup", symbol="EURUSD",
+                         title="Setup candidate", body="System-only alert")
+        db.add(alert)
+        db.flush()
+        db.add(AlertDeliveryRow(
+            alert_id=alert.id, channel="email", payload="", status="pending", attempts=2,
+            last_error="Provider delivery failed", next_attempt_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+
+    sign_in(client, "trader@example.com")
+    alerts = client.get("/api/web/alerts")
+    assert alerts.status_code == 200
+    delivery = next(item for item in alerts.json()[0]["deliveries"] if item["channel"] == "email")
+    assert (delivery["status"], delivery["attempts"]) == ("pending", 2)
+    assert delivery["last_error"] == "Provider delivery failed"
+
+
+def test_alert_rule_crud_validates_conditions_and_requires_csrf(client):
+    add_user("trader@example.com", "trader")
+    with SessionLocal() as db:
+        db.add(SymbolMeta(symbol="EURUSD", point=0.00001, digits=5, pip=0.0001))
+        db.commit()
+    session = sign_in(client, "trader@example.com")
+    headers = {"X-CSRF-Token": session["csrf_token"]}
+    body = {
+        "symbol": "EURUSD", "kind": "setup_grade", "enabled": True, "channels": ["email", "sms"],
+        "minimum_grade": "B", "timezone": "Europe/London",
+        "quiet_start": "22:00", "quiet_end": "07:00", "cooldown_minutes": 45,
+    }
+    assert client.post("/api/web/alert-rules", json=body).status_code == 403
+    created = client.post("/api/web/alert-rules", json=body, headers=headers)
+    assert created.status_code == 201, created.text
+    rule_id = created.json()["id"]
+    assert created.json()["channels"] == ["email", "sms"]
+    assert client.post("/api/web/alert-rules", json=body, headers=headers).status_code == 409
+    invalid = client.post("/api/web/alert-rules", json={
+        "symbol": "EURUSD", "kind": "target_distance", "channels": ["email"],
+    }, headers=headers)
+    assert invalid.status_code == 422
+    updated = client.patch(f"/api/web/alert-rules/{rule_id}", json={"enabled": False}, headers=headers)
+    assert updated.status_code == 200 and updated.json()["enabled"] is False
+    assert client.get("/api/web/alert-rules").json()[0]["enabled"] is False
+    assert client.delete(f"/api/web/alert-rules/{rule_id}", headers=headers).status_code == 204
+
+
+def test_candle_and_storyline_endpoints_require_auth_and_return_persisted_history(client):
+    add_user("trader@example.com", "trader")
+    base = 1_700_000_000
+    with SessionLocal() as db:
+        db.add(SymbolMeta(symbol="EURUSD", point=0.00001, digits=5, pip=0.0001))
+        db.add_all([
+            Candle(symbol="EURUSD", tf="H1", t=base, o=1.1, h=1.2, l=1.0, c=1.15, v=10),
+            Candle(symbol="EURUSD", tf="H1", t=base + 3600, o=1.15, h=1.3, l=1.1, c=1.25, v=12),
+            Candle(symbol="EURUSD", tf="H4", t=base + 20 * 3600, o=1.1, h=1.3, l=1.0, c=1.2, v=20),
+            Candle(symbol="EURUSD", tf="D1", t=base, o=1.1, h=1.2, l=1.0, c=1.15, v=30),
+            QuoteRow(symbol="EURUSD", observed_t=base + 3600, bid=1.24, ask=1.25,
+                     utc_offset=7200, received_at=datetime(2026, 6, 1, 12, 30, tzinfo=timezone.utc)),
+            StorylineEventRow(symbol="EURUSD", tf="D1", direction="bullish", trigger_t=base,
+                              effective_t=base + 86400, candle_t=base, level_price=1.2,
+                              strength="strong"),
+        ])
+        db.commit()
+
+    assert client.get("/api/web/candles/EURUSD/H1").status_code == 401
+    sign_in(client, "trader@example.com")
+
+    quote = client.get("/api/web/quotes")
+    assert quote.status_code == 200
+    assert quote.json()[0]["bid"] == 1.24
+    assert quote.json()[0]["received_at"] == "2026-06-01T12:30:00Z"
+
+    candles = client.get(f"/api/web/candles/EURUSD/H1?from_t={base + 3600}").json()
+    assert candles == [{
+        "time": base + 3600, "open": 1.15, "high": 1.3, "low": 1.1, "close": 1.25, "volume": 12,
+    }]
+    assert client.get("/api/web/candles/EURUSD/H1?from_t=20&to_t=10").status_code == 422
+
+    current = client.get("/api/web/storylines/EURUSD")
+    assert current.status_code == 200, current.text
+    assert current.json()["D1"]["direction"] == "bullish"
+    assert current.json()["D1"]["target_zone"] is None
+    assert current.json()["D1"]["would_be_replaced_by"] == "bearish"
+    assert current.json()["price_source"] == "last_completed_candle"
+    history = client.get("/api/web/storylines/EURUSD/history?timeframe=D1")
+    assert history.status_code == 200, history.text
+    assert len(history.json()) == 1
