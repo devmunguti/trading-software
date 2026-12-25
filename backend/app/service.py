@@ -130,8 +130,17 @@ def _record(session, msgs: list[Message]) -> list[Message]:
 # ---------------------------------------------------------------- ingest bars
 def ingest_bars(session, p, cfg) -> tuple[dict, list[Message]]:
     pip = resolve_pip(p.symbol, p.point, p.digits, cfg.pips())
-    session.merge(SymbolMeta(symbol=p.symbol, point=p.point, digits=p.digits, pip=pip,
-                             utc_offset=p.server_utc_offset, updated_at=datetime.now(timezone.utc)))
+    now = datetime.now(timezone.utc)
+    meta = session.get(SymbolMeta, p.symbol)
+    if meta is None:
+        meta = SymbolMeta(symbol=p.symbol, point=p.point, digits=p.digits, pip=pip,
+                          utc_offset=p.server_utc_offset, updated_at=now)
+        session.add(meta)
+    else:
+        meta.point, meta.digits, meta.pip = p.point, p.digits, pip
+        meta.utc_offset, meta.updated_at = p.server_utc_offset, now
+    if not p.backfill:
+        meta.last_live_received_at = now
     rows = [{"symbol": p.symbol, "tf": p.tf, "t": int(r[0]), "o": r[1], "h": r[2], "l": r[3], "c": r[4],
              "v": int(r[5])} for r in p.bars]
     upsert_candles(session, rows)

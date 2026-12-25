@@ -1,6 +1,6 @@
 # SNR + Storylines Alert System
 
-MT5 (your PC) → **SNR_Feeder EA** → HTTPS → **FastAPI backend on Render** → **email + httpSMS** (SMS from your own Android phone).
+MT5 (your PC) → **SNR_Feeder EA** → HTTPS → **FastAPI backend** → **email + httpSMS** and a private **React web desk**.
 
 The EA only ships *closed* candles and closed deals. All of the course logic runs in the backend
 and tells you when the rules line up. **It never places trades.**
@@ -24,15 +24,85 @@ setup TP remains. Stop changes are notifications only: trades and orders are nev
 Kill-zone reminders are disabled by default (`KILLZONE_REMINDERS=true` enables them).
 Email gets everything; SMS gets `SMS_KINDS` (default: setup, storyline, warning, touched, expired, stop updates, trade outcomes).
 
-## 1. Deploy the backend on Render
+The React web desk provides Today, detected setups, recorded alerts, a manual journal, and read-only settings.
+It is informational only: neither the frontend nor backend web routes place, modify, or cancel orders.
+
+## React web app
+
+- Single-user login is configured with `WEB_SINGLE_USER_EMAIL` and a salted PBKDF2-SHA256 hash in
+  `WEB_SINGLE_USER_PASSWORD_HASH`. The backend verifies the hash; the password and MT5 `INGEST_API_KEY` are
+  never included in frontend code.
+- Sessions use an HTTP-only, SameSite=Lax cookie, a separate CSRF token for mutations, allowed-origin checks,
+  and a persistent login limiter. Five failed attempts in 15 minutes trigger a 15-minute lockout.
+- Single-user mode reuses a matching account from an existing database, or reuses the sole existing account if
+  there is exactly one. When multiple accounts exist, the configured email must match one. Other accounts are
+  disabled and their sessions revoked; database rows are retained. Account creation, assignment, and password
+  changes are disabled in this mode.
+- `WEB_AUTH_MODE=multi_user` remains available for existing deployments that still need admin/trader accounts.
+- Journal P/L is user-entered and is not verified against MT5 history. Targets are estimates and setup grades are
+  heuristics, not guarantees or probabilities.
+- Setup TP/SL statuses are inferred from later H1 candle ranges after a modeled entry touch; they do not confirm
+  that an order was placed, filled, or closed at that price.
+- MT5 candle/storyline timestamps are broker-server timestamps. Until the broker IANA timezone and historical DST
+  rules are known, the app labels them as raw server time. UTC-backed alert and journal timestamps are shown in
+  the browser's local time.
+- Feed age comes from the backend's last live (non-backfill) candle receipt timestamp. Without per-symbol sessions and a holiday calendar,
+  old data is marked **possibly** stale; a weekend/holiday cannot reliably be distinguished from a feeder outage.
+
+### Local development
+
+Terminal 1 — backend:
+
+```powershell
+cd "C:\trading software\backend"
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+copy .env.example .env
+# Set INGEST_API_KEY and WEB_SINGLE_USER_EMAIL in backend\.env.
+# Generate WEB_SINGLE_USER_PASSWORD_HASH with the command below; do not put the plain password in .env.
+```
+
+Generate a salted password hash from a hidden terminal prompt:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from getpass import getpass; from app.web import hash_password; print(hash_password(getpass('Password to hash: ')))"
+```
+
+Copy the printed hash into `WEB_SINGLE_USER_PASSWORD_HASH` in `backend\.env`. Keep real values in that ignored
+file or deployment secret settings, never in source control. In single-user mode, the configured email/hash are
+the source of truth on every startup. Existing accounts are handled as described above.
+
+Start the backend after filling in the environment settings:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Terminal 2 — React:
+
+```powershell
+cd "C:\trading software\frontend"
+npm ci
+npm run dev
+```
+
+Open the URL printed by Vite (normally `http://localhost:5173`). Vite proxies `/api` to the local
+FastAPI server. Run `npm test`, `npm run lint`, and `npm run build` from `frontend` to test and build.
+FastAPI serves `frontend/dist` when present. Set `WEB_COOKIE_SECURE=true` behind HTTPS; local development
+uses `false`.
+
+## 1. Deploy the app on Render
 
 1. Push this folder to a GitHub repo.
-2. Render → New → **Blueprint** → pick the repo (it reads `render.yaml`). Or create a Web Service manually:
-   root dir `backend`, build `pip install -r requirements.txt`, start `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
-3. Fill the environment variables (see `backend/.env.example`). `INGEST_API_KEY` is generated for you; copy it.
-4. Use a paid web instance for real use: free instances sleep and you will miss alerts. Check Render's current
+2. Render → New → **Blueprint** → pick the repo; it reads the root [`render.yaml`](./render.yaml).
+   The Dockerfile installs backend dependencies, builds the Vite app, and serves the bundle from FastAPI.
+3. Set `WEB_SINGLE_USER_EMAIL` and `WEB_SINGLE_USER_PASSWORD_HASH` in Render's environment settings.
+   `INGEST_API_KEY` is generated for you; copy it to the MT5 feeder.
+4. If reusing a database with multiple web accounts, configure the email to match the account that should become
+   the single login before deploying. Other accounts are disabled, not deleted.
+5. Use a paid web instance for real use: free instances sleep and you will miss alerts. Check Render's current
    database plan limits too (free Postgres has had an expiry).
-5. Open `https://YOUR-SERVICE.onrender.com/health`, then test delivery:
+6. Open `https://YOUR-SERVICE.onrender.com/health`, then test delivery:
    `curl -X POST https://YOUR-SERVICE.onrender.com/api/test-notify -H "X-API-Key: YOUR_KEY"`
 
 ### Email (SMTP)
@@ -51,22 +121,33 @@ Set `SMTP_HOST`, `SMTP_PORT` (587 = STARTTLS, or 465 with `SMTP_SSL=true`), `SMT
 2. MT5 → Tools → Options → Expert Advisors → tick **Allow WebRequest for listed URL** and add
    `https://YOUR-SERVICE.onrender.com`.
 3. Attach the EA to one chart (any timeframe), set `InpBackendUrl` and `InpApiKey`.
-   For several symbols use `InpSymbols=XAUUSD,EURUSD` (exact broker names).
+   The EA monitors all symbols currently selected in MT5 Market Watch; symbol selection is not
+   configured through an `InpSymbols` input.
 4. On first start it uploads history (no alerts), then sends each newly closed bar. Check the *Experts* tab.
    Use `InpResendAll=true` for one start if you ever need to re-upload everything.
 5. Keep the PC and MT5 running. WebRequest does not work in the Strategy Tester.
 
-## 3. Read-only API (header `X-API-Key`)
+## 3. API access
 
-`GET /api/state/{symbol}` storylines, alignment, nearest levels · `GET /api/setups` · `GET /api/alerts` ·
-`GET /api/debug/setup/{symbol}` dry-run of the detector with a pass/fail line per rule (nothing is sent) ·
-interactive docs at `/docs`.
+The existing `/api/ingest/*`, `/api/state/*`, `/api/setups`, `/api/alerts`, `/api/symbols`, and
+`/api/debug/*` routes keep their `X-API-Key` authentication. `/health` remains public.
+
+The web app uses a separate cookie-authenticated API: `/api/web/login`, `/api/web/session`,
+`/api/web/logout`, `/api/web/symbols`, `/api/web/state/{symbol}`, `/api/web/setups`,
+`/api/web/alerts`, and `/api/web/journal`. Mutating web requests require a CSRF token. Legacy deal, user, and
+assignment routes remain for multi-user mode; user creation, assignment, and password changes are disabled in
+single-user mode. Interactive docs remain available at `/docs`.
 
 ## 4. Things you must check before trusting it
 
-* **I could not compile the EA or run it in MT5 here.** The backend is covered by tests (`pytest` in `backend/`,
-  18 passing, including the full ingest → analysis → alert path on SQLite). The Postgres path uses the standard
+* **I could not compile the EA or run it in MT5 here.** The backend tests (`pytest` in `backend/`)
+  cover the ingest → analysis → alert path on SQLite, web authentication, role isolation, deal assignment,
+  and journal privacy. The Postgres path uses the standard
   `ON CONFLICT` upsert but was not run against a live Postgres.
+* **Broker timezone and holiday calendar.** The feeder sends candle timestamps and the current server UTC offset,
+  but not an IANA timezone, historical DST offsets, or per-symbol trading/holiday sessions. Broker-derived web
+  times therefore remain labeled server time, and stale status is only marked as possible because market closures
+  cannot be determined from the current data contract.
 * **H4 alignment / server time.** Asia = first 2 H4 candles of your *broker's* day, and the course's H4 candles
   only match brokers whose H4 boundaries match the instructor's. Compare your broker's H4 candles with the course.
 * **Pip size.** Gold defaults to 1 pip = 0.10 (`PIP_OVERRIDES`). Check against your broker's digits.
@@ -77,3 +158,5 @@ interactive docs at `/docs`.
 * **Not implemented** because the course didn't define them (or they are too subjective): trend lines, decision points,
   and medium-risk entries. Stop updates are advisory; apply them manually in your trading platform.
 * Compare the storylines in `/api/state/XAUUSD` with ones you can mark by hand before relying on the alerts. Then forward-test on a demo account.
+* **Web login operations:** there is no password-reset flow. In single-user mode, update the encoded hash in the
+  environment and restart/redeploy to change the password.

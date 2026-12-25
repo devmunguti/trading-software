@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app import notify
 from app.config import Settings
-from app.db import Base, DealRow, SessionLocal, SetupRow, engine
+from app.db import Base, DealRow, SessionLocal, SetupRow, SymbolMeta, engine
 from app.engine.types import Bar
 from app.main import app
 from app.messages import storyline_msg
@@ -60,6 +60,8 @@ def test_backfill_then_live_flow(client):
     for tf, n in (("H1", 600), ("H4", 400), ("D1", 300), ("W1", 120), ("MN1", 40)):
         r = post_bars(client, tf, series(tf, n), backfill=True)
         assert r.status_code == 200, r.text
+    with SessionLocal() as session:
+        assert session.get(SymbolMeta, "XAUUSD").last_live_received_at is None
     assert client.sent == []                       # history never alerts
     snap = client.get("/api/state/XAUUSD", headers=KEY).json()
     assert set(snap["storylines"]) == {"MN1", "W1", "D1"} and snap["guidance"]
@@ -70,6 +72,8 @@ def test_backfill_then_live_flow(client):
     last = series("D1", 301)[-1]
     r = post_bars(client, "D1", [last])
     assert r.status_code == 200 and r.json()["analysed"]
+    with SessionLocal() as session:
+        assert session.get(SymbolMeta, "XAUUSD").last_live_received_at is not None
     assert any(k == "email" and "briefing" in s for k, s in client.sent)
     n = len(client.sent)
     post_bars(client, "D1", [last])                # same bar again -> deduped

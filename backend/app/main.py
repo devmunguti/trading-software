@@ -6,9 +6,14 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response as StarletteResponse
+from starlette.types import Scope
 
 from . import service
 from .config import Settings, get_settings
@@ -16,6 +21,7 @@ from .db import AlertRow, SessionLocal, SetupRow, SymbolMeta, init_db, load_bars
 from .engine.setup import detect_confirmation
 from .notify import Message, dispatch
 from .schemas import BarsPayload, DealsPayload
+from .web import bootstrap_admin, bootstrap_single_user, router as web_router
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("snr")
@@ -51,6 +57,11 @@ async def _kz_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    cfg = get_settings()
+    if cfg.web_auth_mode == "single_user":
+        bootstrap_single_user(cfg)
+    else:
+        bootstrap_admin(cfg)
     task = asyncio.create_task(_kz_loop()) if get_settings().killzone_reminders else None
     yield
     if task:
@@ -128,3 +139,19 @@ def test_notify(cfg: Settings = Depends(get_settings)):
                 "SNR system test: SMS delivery works.")
     cfg2 = cfg.model_copy(update={"email_kinds": "all", "sms_kinds": "all"})
     return dispatch(cfg2, [m])
+
+
+app.include_router(web_router)
+
+frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if frontend_dist.is_dir():
+    class SPAStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope: Scope) -> StarletteResponse:
+            try:
+                return await super().get_response(path, scope)
+            except StarletteHTTPException as error:
+                if error.status_code != 404 or path == "api" or path.startswith(("api/", "assets/")):
+                    raise
+                return await super().get_response("index.html", scope)
+
+    app.mount("/", SPAStaticFiles(directory=frontend_dist, html=True), name="web-ui")

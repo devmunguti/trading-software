@@ -1,4 +1,16 @@
-backend/.env
+# Local environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and generated build output
+node_modules/
+dist/
+build/
+.pytest_cache/
+frontend/Frontend UI Figma/
+
+# Backend local files
 backend/.venv/
 backend/.pytest_cache/
 backend/__pycache__/

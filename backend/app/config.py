@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # (label, IANA timezone, hour, minute) - local times, so daylight saving is handled.
@@ -22,6 +24,14 @@ class Settings(BaseSettings):
     # --- security / storage
     ingest_api_key: str = ""
     database_url: str = "sqlite:///./snr.db"
+    web_auth_mode: Literal["single_user", "multi_user"] = "single_user"
+    web_single_user_email: str = ""
+    web_single_user_password_hash: SecretStr = SecretStr("")
+    web_bootstrap_admin_email: str = ""
+    web_bootstrap_admin_password: SecretStr = SecretStr("")
+    web_session_ttl_hours: int = 168
+    web_cookie_secure: bool = False
+    web_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # --- email (SMTP)
     smtp_host: str = ""

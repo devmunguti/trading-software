@@ -1,23 +1,28 @@
-# Render Blueprint. Check Render's current plan names/limits before deploying:
-# free web services sleep when idle and free Postgres databases can expire.
+# Render Blueprint. This Docker service builds the React app and serves it from FastAPI.
+# Check current Render plan names/limits before deploying; free services can sleep or expire.
 services:
   - type: web
     name: snr-backend
-    runtime: python
-    plan: starter            # use "free" only for testing (it sleeps => missed alerts)
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.3
       - key: DATABASE_URL
         fromDatabase:
           name: snr-db
           property: connectionString
       - key: INGEST_API_KEY
         generateValue: true
+      - key: WEB_AUTH_MODE
+        value: single_user
+      - key: WEB_SINGLE_USER_EMAIL
+        sync: false
+      - key: WEB_SINGLE_USER_PASSWORD_HASH
+        sync: false
+      - key: WEB_COOKIE_SECURE
+        value: "true"
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT
@@ -41,4 +46,4 @@ services:
 
 databases:
   - name: snr-db
-    plan: free               # change to a paid plan for permanent storage
+    plan: free
