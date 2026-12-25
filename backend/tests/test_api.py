@@ -178,4 +178,40 @@ def test_email_template_escapes_dynamic_content():
     html = notify._email_html("<script>bad</script>", "price < 2\nsecond line")
     assert "&lt;script&gt;bad&lt;/script&gt;" in html
     assert "price &lt; 2<br />second line" in html
-    assert "SNR Storyline Alerts" in html
+    assert "SNR STORYLINE ALERTS" in html
+    assert 'src="cid:snr-logo"' in html
+    assert 'width="170"' in html
+
+
+def test_send_email_embeds_the_logo(monkeypatch):
+    sent = []
+
+    class SMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def ehlo(self):
+            pass
+
+        def starttls(self):
+            pass
+
+        def send_message(self, message):
+            sent.append(message)
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", SMTP)
+    cfg = SimpleNamespace(smtp_host="smtp.example.com", smtp_port=587, smtp_ssl=False,
+                          smtp_user="", smtp_password="", email_from="sender@example.com",
+                          email_to="recipient@example.com")
+
+    assert notify.send_email(cfg, "Alert", "Body")
+    logo_parts = [part for part in sent[0].walk() if part.get("Content-ID") == "<snr-logo>"]
+    assert len(logo_parts) == 1
+    assert logo_parts[0].get_content_type() == "image/jpeg"
+    assert logo_parts[0].get_content_disposition() == "inline"

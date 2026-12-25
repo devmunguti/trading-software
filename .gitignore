@@ -1,19 +1,34 @@
-# Local environment variables and secrets
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
 
-# Dependencies and generated build output
+# Local credentials, keys and private files
+secrets/
+credentials/
+*_api_key*
+*api-key*
+*.pem
+*.key
+
+# Dependencies, caches and generated build output
 node_modules/
+**/.venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+coverage/
 dist/
 build/
-.pytest_cache/
-frontend/Frontend UI Figma/
+*.log
+*.pid
 
-# Backend local files
-backend/.venv/
-backend/.pytest_cache/
-backend/__pycache__/
+# Design references and backend local state
+frontend/Frontend UI Figma/
 backend/**/__pycache__/
 backend/*.db
-*.py[cod]
+backend/.snr-server.pid
+*.db
+*.sqlite
+*.sqlite3

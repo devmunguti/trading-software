@@ -27,6 +27,52 @@ Email gets everything; SMS gets `SMS_KINDS` (default: setup, storyline, warning,
 The React web desk provides Today, detected setups, recorded alerts, a manual journal, and read-only settings.
 It is informational only: neither the frontend nor backend web routes place, modify, or cancel orders.
 
+## Architecture and project structure
+
+```mermaid
+flowchart LR
+    MT5[MT5 terminal] --> EA[MQL5 feeder]
+    EA -->|closed candles and deals| API[FastAPI]
+    API --> Engine[Levels, structure, storylines and setups]
+    API --> DB[(SQLite locally / PostgreSQL on Render)]
+    API --> Web[React web desk]
+    API --> Mail[SMTP email]
+    API --> SMS[httpSMS]
+```
+
+| Path | Purpose |
+|---|---|
+| `mql5/SNR_Feeder.mq5` | Reads closed candles and deal history from MT5 Market Watch and sends them with `X-API-Key`. |
+| `backend/app/main.py` | FastAPI entry point, ingestion routes, startup and background kill-zone loop. |
+| `backend/app/config.py` | Environment settings, strategy parameters and kill-zone times. |
+| `backend/app/db.py` | SQLAlchemy models, database setup and candle upserts. |
+| `backend/app/schemas.py` | Validated MT5 candle and deal request shapes. |
+| `backend/app/service.py` | Ingestion orchestration, storyline/setup calculation, lifecycle updates and notification creation. |
+| `backend/app/engine/levels.py` | Support/resistance, role flips and candle rejections. |
+| `backend/app/engine/structure.py` | Swing-based market-structure breaks. |
+| `backend/app/engine/storyline.py` | Monthly, weekly and daily storyline detection. |
+| `backend/app/engine/setup.py` | H4/H1 confirmation setup detection, grading and expiry. |
+| `backend/app/notify.py` | SMTP and httpSMS delivery. |
+| `backend/app/web.py` | Cookie login, CSRF, rate limiting and authenticated web routes. |
+| `frontend/src/` | React, TypeScript, Vite and TanStack Query user interface. |
+| `backend/tests/` | Backend engine, API, ingestion, notification and authentication tests. |
+| `frontend/src/freshness.test.ts` | Frontend feed-age logic tests. |
+| `Dockerfile`, `render.yaml` | Production image build and Render Blueprint configuration. |
+| `Run SNR.bat`, `Run SNR.ps1` | Optional Windows launcher for the local backend. |
+| `my logo.jpeg` | Logo embedded in HTML alert emails when available. |
+
+The main tables are `candles` (unique by symbol, timeframe and bar-open epoch),
+`symbol_meta` (broker digits, pip size and last live-feed receipt), `storyline_events`,
+`setups`, `alerts`, and `deals` (unique MT5 ticket, with `position_id` for partial-close
+grouping). Web access adds `web_users`, `web_sessions`, `web_login_attempts`,
+`deal_assignments`, and `journal_entries`. Candle, event, setup and alert rows are related
+by symbol or event keys rather than database foreign keys.
+
+The MT5 feeder authenticates with `X-API-Key`; web users authenticate separately with a
+hashed password and HTTP-only session cookie. Mutating web requests require CSRF protection.
+Backend timestamps are stored as epochs or UTC; MT5 candle/storyline dates remain labeled as
+broker-server time until its historical timezone/DST rules are configured.
+
 ## React web app
 
 - Single-user login is configured with `WEB_SINGLE_USER_EMAIL` and a salted PBKDF2-SHA256 hash in
